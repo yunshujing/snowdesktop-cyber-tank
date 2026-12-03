@@ -1,25 +1,23 @@
 # Changelog
 
-## 2.0.2 — 2026-12-03
+## 2.0.1 追加 — 2026-12-03
 
-- **The repo and the workshop listing now carry a preview gallery.** The other
-  three widgets all ship a `previews/` directory and a `previewGallery` array;
-  this one had only the single cover, which is why the listing looked bare
-  next to them. Added `previews/code-4x2.png`, `previews/neon-4x2.png` and
-  `previews/lively-5x4.png`, and the cover is now the populated 4×2 shot.
-- **The gallery shots show a populated tank.** The preview fixtures render an
-  empty tank -- two fish and a kelp bed -- which is honest but reads as a blank
-  card in a still image. The gallery was rendered from a staging copy whose
-  setup fills the tank (five fish, all five critters, plants, coral, castle,
-  rocks) so the three views are shown with something in them. That staging copy
-  is a render fixture only; the shipped package is unchanged.
-- **README rewritten in the same shape as the other widgets** -- 功能 / 安装 /
-  设置项 / 兼容性 / 实现要点 / 开发 / 设计来源 / 第三方资源 / License, with
-  the preview, the unofficial notice and the repo-and-workshop sync line up
-  top. The previous English bullet list did not match the other three repos.
-- Repo metadata: topics `aquarium, desktop-widget, lua, snowdesktop,
-  snowdesktop-widget, windows`, homepage set to the workshop page.
-- No code change; 168 tests, lint and validate green.
+同版本内的展示层补齐，不改组件版本号：只动预览图、README 和仓库元数据，
+包内容与 2.0.1 已发布的一致。
+
+- **加了预览画廊。** 另外三个组件都带 `previews/` 目录和 `previewGallery`
+  数组，这个只有一张封面，所以列表页比它们空。新增代码视图、霓虹视图的
+  4×2 与生动视图的 5×4 三张，封面换成内容饱满的 4×2。
+- **画廊图展示满缸。** 预览夹具渲染的是空缸——两条鱼加一片水草，静态图里
+  看着像张空白卡片。画廊从一份临时副本渲染，那份副本的 setup 把缸填满
+  （五条鱼、五只动物、水草、珊瑚、城堡、礁石），三个视图都有东西可看。
+  临时副本只用于渲染，发布的包没有改动。
+- **README 改成其他组件的结构** —— 功能 / 安装 / 设置项 / 兼容性 /
+  实现要点 / 开发 / 设计来源 / 第三方资源 / License，预览图、非官方声明、
+  仓库与工坊同步说明都放在开头。之前那份英文条目式和其他三个仓库不一致。
+- 仓库元数据：topics `aquarium, desktop-widget, lua, snowdesktop,
+  snowdesktop-widget, windows`，homepage 指向工坊页面。
+- 无代码改动；168 测试、lint、validate 全绿。
 
 ## 2.0.1 — 2026-12-03
 

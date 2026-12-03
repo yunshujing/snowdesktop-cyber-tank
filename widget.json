@@ -10,7 +10,7 @@
   "license": "MIT",
   "name": "赛博鱼缸",
   "nameKey": "lua_widget.pocket_tank.name",
-  "version": "2.0.2",
+  "version": "2.0.1",
   "description": "A fish tank that swims, grows and saves up sand dollars, in lively, neon and code views. Source: https://github.com/yunshujing/snowdesktop-cyber-tank",
   "descriptionKey": "lua_widget.pocket_tank.description",
   "preview": "preview.png",
