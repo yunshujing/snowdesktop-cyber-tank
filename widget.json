@@ -10,14 +10,14 @@
   "license": "MIT",
   "name": "赛博鱼缸",
   "nameKey": "lua_widget.pocket_tank.name",
-  "version": "2.0.0",
-  "description": "A tiny pocket fish tank that swims, grows and saves up sand dollars, in lively, neon and code views.",
+  "version": "2.0.1",
+  "description": "A fish tank that swims, grows and saves up sand dollars, in lively, neon and code views. Source: https://github.com/yunshujing/snowdesktop-cyber-tank",
   "descriptionKey": "lua_widget.pocket_tank.description",
   "preview": "preview.png",
   "locales": {
     "zh-CN": {
       "lua_widget.pocket_tank.name": "赛博鱼缸",
-      "lua_widget.pocket_tank.description": "一个会自己游动、长大、攒沙币的小水族箱，支持生动、霓虹与代码三种视图。\n\n灵感来自 pocket-tank（非官方组件）。",
+      "lua_widget.pocket_tank.description": "一个会自己游动、长大、攒沙币的小水族箱，支持生动、霓虹与代码三种视图。\n\n源码与问题反馈：https://github.com/yunshujing/snowdesktop-cyber-tank\n\n灵感来自 pocket-tank（非官方组件）。",
       "lua_widget.pocket_tank.mode_lively": "生动",
       "lua_widget.pocket_tank.mode_code": "代码",
       "lua_widget.pocket_tank.hud_fish": "{0} 条鱼",
@@ -82,7 +82,7 @@
     },
     "en-US": {
       "lua_widget.pocket_tank.name": "Cyber Tank",
-      "lua_widget.pocket_tank.description": "A tiny pocket fish tank that swims, grows and saves up sand dollars, in lively, neon and code views.\n\nInspired by pocket-tank (unofficial widget).",
+      "lua_widget.pocket_tank.description": "A fish tank that swims, grows and saves up sand dollars, in lively, neon and code views.\n\nSource and issues: https://github.com/yunshujing/snowdesktop-cyber-tank\n\nInspired by pocket-tank (unofficial widget).",
       "lua_widget.pocket_tank.mode_lively": "Lively",
       "lua_widget.pocket_tank.mode_code": "Code",
       "lua_widget.pocket_tank.hud_fish": "{0} fish",

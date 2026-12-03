@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.1 — 2026-12-03
+
+- **The workshop blurb now carries the repo link.** The description the
+  workshop page shows is the widget's own locale string, so the source URL
+  lives there rather than in the store form. Both locales now end with the
+  repo link, and the English text no longer says "pocket fish tank" -- it still
+  had the old name after the 2.0.0 rename.
+- No code change; 168 tests, lint and validate green.
+
 ## 2.0.0 — 2026-12-03
 
 The widget is published as **赛博鱼缸 / Cyber Tank**, and the version line is
