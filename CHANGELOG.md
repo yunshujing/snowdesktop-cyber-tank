@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.2 — 2026-12-03
+
+- **The repo and the workshop listing now carry a preview gallery.** The other
+  three widgets all ship a `previews/` directory and a `previewGallery` array;
+  this one had only the single cover, which is why the listing looked bare
+  next to them. Added `previews/code-4x2.png`, `previews/neon-4x2.png` and
+  `previews/lively-5x4.png`, and the cover is now the populated 4×2 shot.
+- **The gallery shots show a populated tank.** The preview fixtures render an
+  empty tank -- two fish and a kelp bed -- which is honest but reads as a blank
+  card in a still image. The gallery was rendered from a staging copy whose
+  setup fills the tank (five fish, all five critters, plants, coral, castle,
+  rocks) so the three views are shown with something in them. That staging copy
+  is a render fixture only; the shipped package is unchanged.
+- **README rewritten in the same shape as the other widgets** -- 功能 / 安装 /
+  设置项 / 兼容性 / 实现要点 / 开发 / 设计来源 / 第三方资源 / License, with
+  the preview, the unofficial notice and the repo-and-workshop sync line up
+  top. The previous English bullet list did not match the other three repos.
+- Repo metadata: topics `aquarium, desktop-widget, lua, snowdesktop,
+  snowdesktop-widget, windows`, homepage set to the workshop page.
+- No code change; 168 tests, lint and validate green.
+
 ## 2.0.1 — 2026-12-03
 
 - **The workshop blurb now carries the repo link.** The description the
