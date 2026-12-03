@@ -1,0 +1,6 @@
+.snowwidget
+*.snowwidget
+out-*.png
+prof-run/
+.mimosa/
+__pycache__/
