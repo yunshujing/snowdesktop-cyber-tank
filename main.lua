@@ -2064,7 +2064,14 @@ local function renderAscii(model, w, h)
             -- mid-tone colour put the glyph under the water gradient's own
             -- value and the fish disappeared into the ground.
             local ink = model.night and shade(f.color, -0.10) or f.color
-            glowPut(glyph:sub(k, k), baseX + (k - 1) * fcw, baseY + offset,
+            -- One pass per character, not two. This loop is the last big block
+            -- in the code view: a fish glyph runs 6-11 characters, each one
+            -- stamped twice for the glow, and the live host killed the callback
+            -- right here. The fish is the one subject on the card that is
+            -- already the brightest ink at the largest size, so it reads
+            -- without the underlay; the glow stays on the animals and decor,
+            -- which are small and need it.
+            flatPut(glyph:sub(k, k), baseX + (k - 1) * fcw, baseY + offset,
                 size, ink, 1)
         end
         if (f.bump or 0) > ascii.BUMP_FLOOR then
