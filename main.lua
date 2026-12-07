@@ -1679,10 +1679,15 @@ local function renderAscii(model, w, h)
         -- Scatter field: the reference tank is black with a sparse drift of
         -- faint characters. It belongs to the ground, so a fully transparent
         -- view leaves it out rather than stippling the wallpaper.
+        --
+        -- Thinned to one in 41 cells rather than one in 11.5: this ran to about
+        -- 45 draw.text calls a frame, which is a fifth of the whole code-view
+        -- budget spent on background dust. The scatter is a texture, not a
+        -- subject, and at 1/41 it still reads as a drift of characters.
         local dots = { ".", ",", "'", "`" }
         for row = 0, math.floor(h / 13) do
             for col = 0, math.floor(w / 15) do
-                local n = (row * 41 + col * 29 + row * col * 13) % 23
+                local n = (row * 41 + col * 29 + row * col * 13) % 41
                 if n < 2 then
                     draw.text(col * 15 + (n * 6) % 12, row * 13 + (n * 9) % 10,
                         dots[(n + row) % #dots + 1], 9, 0x0F3348, 0, false,
@@ -1880,7 +1885,7 @@ local function renderAscii(model, w, h)
     -- which is why the two beds never matched.
     --
     -- A glyph column is far coarser than a vector stroke, so 27 blades would be
-    -- a solid wall: every third plant is drawn, and a narrow card keeps every
+    -- a solid wall: every fourth plant is drawn, and a narrow card keeps every
     -- sixth.
     -- Night keeps every tone below its daytime value -- the brightening pass
     -- exists to make the glyph layer legible, not to invert the clock.
@@ -1888,8 +1893,13 @@ local function renderAscii(model, w, h)
     local plantMid = model.night and 0x1B7A42 or 0x22C55E
     local plantTip = model.night and 0x6FAF84 or 0xD9FBE5
     local floorY = h - ch * 0.2
+    -- Stride 4, not 3. At stride 3 the bed was 108 of the roughly 200
+    -- draw.text calls this callback spends, and the live host killed the
+    -- callback inside it. Every fourth blade still reads as a bed; the gap
+    -- between clumps is wider, which is what the reference tank looks like
+    -- anyway. Narrow cards keep every sixth.
     local narrow = w < 260
-    local stride = narrow and 6 or 3
+    local stride = narrow and 6 or 4
     for index = 1, #model.plants do
         local plant = model.plants[index]
         if index % stride == 1 then

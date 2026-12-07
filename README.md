@@ -6,7 +6,7 @@
 
 > 非官方组件，与 pocket-tank / pocket-reef 均无隶属关系。英文名「Cyber Tank」。
 
-> **仓库与工坊已同步到 2.0.8。** 本仓库的 Release 与 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3850023438) 发布的是同一个 `.snowwidget` 包。
+> **仓库与工坊已同步到 2.0.9。** 本仓库的 Release 与 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3850023438) 发布的是同一个 `.snowwidget` 包。
 
 ## 功能
 
