@@ -1580,6 +1580,15 @@ local fishCover = { n = 0, x = {}, y = {}, size = {} }
 
 local function buildFishCover(model, w, h, sandTop)
     local fish = model.tank.fish
+    -- Nothing to hide: the cache exists only to decide which pellets sit behind
+    -- a painted body, so an empty food list makes the whole computation dead
+    -- work. On a 240 px card that is a per-fish screen map plus a size solve
+    -- every frame, and the live host's quota counts instructions -- this ran
+    -- even when the tank had not been fed at all.
+    if type(model.tank.food) ~= "table" or #model.tank.food == 0 then
+        fishCover.n = 0
+        return
+    end
     -- Same roster as the draw loops: the cache only exists to hide pellets
     -- under painted bodies, so covering an undrawn fish would hide food under
     -- nothing.
@@ -1673,20 +1682,25 @@ local function renderAscii(model, w, h)
             ground)
         -- Scanlines: what makes the ground read as a terminal. They scale with
         -- the background so a fully transparent view leaves no stipple behind.
-        for y = 0, h - 1, 4 do
+        -- Every 8 px, not 4: the host's quota counts Lua instructions, and this
+        -- loop is 60 draw.line calls a frame on a 240 px card. At 8 px it is 30
+        -- and the banding is still what makes the ground read as a terminal.
+        for y = 0, h - 1, 8 do
             draw.line(0, y, w, y, 1, 0x000000, 0.05 * ground)
         end
         -- Scatter field: the reference tank is black with a sparse drift of
         -- faint characters. It belongs to the ground, so a fully transparent
         -- view leaves it out rather than stippling the wallpaper.
         --
-        -- Thinned to one in 41 cells rather than one in 11.5: this ran to about
-        -- 45 draw.text calls a frame, which is a fifth of the whole code-view
-        -- budget spent on background dust. The scatter is a texture, not a
-        -- subject, and at 1/41 it still reads as a drift of characters.
+        -- Sampled on a 2x2 lattice instead of testing every cell. The old form
+        -- iterated 513 cells a frame to draw about 25 characters; the host's
+        -- quota counts instructions, so the 488 cells that failed the test were
+        -- as expensive as the ones that passed. Walking every second row and
+        -- column is 140 iterations for the same scatter, and the drift is
+        -- random-looking either way.
         local dots = { ".", ",", "'", "`" }
-        for row = 0, math.floor(h / 13) do
-            for col = 0, math.floor(w / 15) do
+        for row = 0, math.floor(h / 13), 2 do
+            for col = 0, math.floor(w / 15), 2 do
                 local n = (row * 41 + col * 29 + row * col * 13) % 41
                 if n < 2 then
                     draw.text(col * 15 + (n * 6) % 12, row * 13 + (n * 9) % 10,
