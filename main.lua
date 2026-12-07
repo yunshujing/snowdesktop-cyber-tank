@@ -1729,6 +1729,17 @@ local function renderAscii(model, w, h)
         draw.text(x, y, value, size, color, 0, false, true, nil,
             alpha or 1, MONO)
     end
+    -- One pass, no glow. For the kelp bed, which is the largest single block of
+    -- glyphs in this view -- nine blades of up to fifteen rows each -- so its
+    -- glow pass was roughly half of everything this callback drew. Measured at
+    -- 392x240 it cost 190 draw.text calls a frame; the quota kills the callback
+    -- inside that loop, which blanks the whole card. The bed is background
+    -- texture, and a single pass still reads as a lit column of weed because
+    -- the colour is already the bright one.
+    local function flatPut(value, x, y, size, color, alpha)
+        draw.text(x, y, value, size, color, 0, false, true, nil,
+            alpha or 1, MONO)
+    end
     -- No sand band: the reference floor is bare black with a faint scatter,
     -- and the blades grow straight out of it.
     for col = 1, cols, 2 do
@@ -1893,9 +1904,9 @@ local function renderAscii(model, w, h)
                 local tint = u < 0.4 and plantLow or (u < 0.82 and plantMid
                     or plantTip)
                 if step == height - 1 then
-                    glowPut("Y", x, y, grid, plantTip, glow)
+                    flatPut("Y", x, y, grid, plantTip, glow)
                 else
-                    glowPut("|", x, y, grid, tint, glow)
+                    flatPut("|", x, y, grid, tint, glow)
                 end
                 if step > 1 and (step + index) % 3 == 0 then
                     put((index % 2 == 0) and "/" or "\\", x - cw * 0.85, y,
@@ -1917,9 +1928,9 @@ local function renderAscii(model, w, h)
             local x = (col - 1) * cw + sway * cw * 0.7 + copy * cw * 0.35
             local y = floorY - (step + 1) * ch
             if step == height - 1 then
-                glowPut("Y", x, y, grid, plantTip, glow)
+                flatPut("Y", x, y, grid, plantTip, glow)
             else
-                glowPut("|", x, y, grid,
+                flatPut("|", x, y, grid,
                     u < 0.45 and plantLow or plantMid, glow)
             end
         end
