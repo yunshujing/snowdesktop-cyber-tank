@@ -526,6 +526,39 @@ return {
         truthy(c.energy > 0, "and recovers a little energy")
     end,
 
+    -- Offline time has to digest the meal too. `grow`, `growHold` and `excite`
+    -- are only aged inside step(), so an absence of any length left them frozen
+    -- at whatever the last bite set. Because `growDraw` is not persisted,
+    -- `sim.drawn` falls back to the raw `grow`, so the first frame after a week
+    -- away painted a 2.4x fish that then sat swollen for the whole hold plus the
+    -- decay tail -- 27 seconds of a fish twice its size.
+    ["offline time relaxes the meal reaction"] = function()
+        local tank = sim.newTank(9)
+        local f = tank.fish[1]
+        sim.reactToMeal(f)
+        f.growDraw = nil
+        f.exciteDraw = nil
+        truthy((f.grow or 0) > 0, "the meal armed the swell")
+        sim.advanceOffline(tank, 86400)
+        same(f.grow, 0, "a day away digests the swell")
+        same(f.growHold, 0, "and the hold")
+        same(f.excite, 0, "and the pulse")
+        local grow, excite = sim.drawn(f)
+        same(grow, 0, "the first frame after a week draws at rest")
+        same(excite, 0, "with no stale pulse")
+    end,
+
+    -- Even a short absence has to clear it: the hold is 2.5 s, so a tank hidden
+    -- for a minute came back mid-reaction and stayed there.
+    ["a short absence also relaxes the meal reaction"] = function()
+        local tank = sim.newTank(10)
+        local c = sim.addCritter(tank, "snail")
+        sim.reactToMeal(c)
+        sim.advanceOffline(tank, 60)
+        same(c.grow, 0, "a minute away digests the swell")
+        same(c.excite, 0, "and the pulse")
+    end,
+
     ["a meal holds its full size before the reaction eases"] = function()
         -- The regression: the excite pulse -- the biggest part of the visible
         -- reaction at +35% vector / +75% ASCII against the swell's +26% -- used
@@ -1232,6 +1265,289 @@ return {
         same(#tank.food, 0, "the settled pellet was eaten")
         truthy((f.excite or 0) > 0, "the fish reacted to it")
         truthy((f.grow or 0) > 0, "it took the meal's growth")
+    end,
+
+    -- The bite is instantaneous in the simulation -- a pellet is eaten or it is
+    -- not -- but painting that instant moved the drawn size 61% between two
+    -- consecutive frames: +26% swell and +35% pulse landing on the same frame.
+    -- Four pellets read as four jumps, which is what "eating looks stuttery"
+    -- was. The renderers now read an eased pair; the sim keeps the real one.
+    ["the drawn swell catches the sim over a few frames, not one"] = function()
+        local tank = sim.newTank(11)
+        local f = tank.fish[1]
+        f.hunger = 9
+        f.x, f.y = 0.5, 0.5
+        tank.food = { { x = 0.5, y = 0.5, life = 60, size = 1 } }
+        tank.foodRev = (tank.foodRev or 0) + 1
+
+        -- The frame the pellet is eaten: the sim jumps, the drawing does not.
+        -- `relaxMeal` runs before the eat in the same step, so the eased pair
+        -- spends exactly one frame at its old value -- that one-frame lag is
+        -- the price of easing, and it is invisible at 60 fps.
+        local before = select(1, sim.drawn(f))
+        sim.step(tank, 1 / 60, { night = false, realDt = 1 / 60 })
+        truthy(f.grow > 0, "the sim took the meal")
+        local afterOne = select(1, sim.drawn(f))
+        truthy(afterOne < f.grow * 0.5, string.format(
+            "one frame must not carry half the swell: sim %.4f, drawn %.4f",
+            f.grow, afterOne))
+        -- The next frame starts moving, and by a fraction, not a jump.
+        sim.step(tank, 1 / 60, { night = false, realDt = 1 / 60 })
+        local afterTwo = select(1, sim.drawn(f))
+        truthy(afterTwo > afterOne, "the second frame starts the swell")
+        truthy(afterTwo - afterOne < f.grow * 0.5,
+            "and it moves in a fraction, not a jump")
+
+        -- Half a second of frames: it converges (0.5 s is five time constants).
+        for _ = 1, 30 do
+            sim.step(tank, 1 / 60, { night = false, realDt = 1 / 60 })
+        end
+        local growDraw, exciteDraw = sim.drawn(f)
+        near(growDraw, f.grow, 0.02, "the swell has caught the sim")
+        near(exciteDraw, f.excite, 0.02, "and so has the pulse")
+    end,
+
+    -- The eased pair must never overshoot the simulation, or a bite would read
+    -- as the animal swelling past its own meal and settling back.
+    ["the drawn swell never passes the simulation"] = function()
+        local tank = sim.newTank(12)
+        local f = tank.fish[1]
+        f.grow, f.growHold, f.excite = 0.4, sim.GROW_HOLD, 1
+        for _ = 1, 120 do
+            sim.relaxMeal(f, 1 / 60)
+            local growDraw, exciteDraw = sim.drawn(f)
+            truthy(growDraw <= (f.grow or 0) + 1e-9,
+                "drawn grow must not exceed sim grow")
+            truthy(exciteDraw <= (f.excite or 0) + 1e-9,
+                "drawn excite must not exceed sim excite")
+        end
+    end,
+
+    -- A save loaded mid-swell opens at the size it was, not animating up from
+    -- zero: `growDraw` is not persisted, so the accessor falls back to the sim
+    -- pair until the first step writes it.
+    ["a load mid-swell draws at its real size on the first frame"] = function()
+        local tank = sim.newTank(13)
+        local f = tank.fish[1]
+        f.grow, f.excite = 0.78, 0.5
+        -- No growDraw/exciteDraw yet, exactly as after a load.
+        local growDraw, exciteDraw = sim.drawn(f)
+        near(growDraw, 0.78, 1e-9, "the swell is the saved one")
+        near(exciteDraw, 0.5, 1e-9, "and so is the pulse")
+    end,
+
+    -- A starving fish parked on the rest line used to stand up and lie down
+    -- every couple of seconds: stress climbs at STRESS_HUNGRY while swimming
+    -- and falls at STRESS_DOWN while resting, so it oscillated across 7.5.
+    -- Measured on the live tank's exact state, twelve flips in twenty-four
+    -- seconds -- the animal read as twitching, not resting. The hysteresis
+    -- below the entry point turns the same duty cycle into a few long rests.
+    ["a resting fish does not stand up the step it dips under the line"] = function()
+        local tank = sim.newTank(31)
+        local f = tank.fish[1]
+        -- The live save's values: hunger pinned at the floor, stress just
+        -- above the rest trigger.
+        f.hunger, f.energy, f.stress = 10, 10, 7.49
+        local flips, prev = 0, f.goal
+        for _ = 1, 120 do
+            sim.step(tank, 0.5, { night = false, realDt = 0.5 })
+            if prev ~= f.goal and (f.goal == "rest" or prev == "rest") then
+                flips = flips + 1
+            end
+            prev = f.goal
+        end
+        truthy(flips <= 8, string.format(
+            "sixty seconds of hunger must not flicker rest/active: %d flips",
+            flips))
+        -- And the fish does still rest: the hysteresis is a band, not a lock.
+        truthy(f.stress <= 7.5 + 1e-9, "stress came back off the ceiling")
+    end,
+
+    -- The band has to be below the entry point, or it never applies.
+    ["the rest exit sits below the rest trigger"] = function()
+        truthy(sim.STRESS_REST_EXIT < 7.5,
+            "a fish enters rest above 7.5 and leaves below it")
+        -- The band width is what sets how long one rest lasts, so pin it rather
+        -- than just asserting "narrow enough": the comment on the constant claims
+        -- a 0.05 band (~8 s at STRESS_DOWN 0.006/s), and a value that drifted to
+        -- 7.4 would give 17 s rests -- a tank that reads as asleep.
+        local band = 7.5 - sim.STRESS_REST_EXIT
+        near(band, 0.05, 1e-9, "the band is the documented 0.05")
+        local restSeconds = band / sim.STRESS_DOWN
+        truthy(restSeconds >= 5 and restSeconds <= 12, string.format(
+            "one rest lasts about 8 s, got %.1f", restSeconds))
+    end,
+
+    -- Feeding used to lower only hunger, never stress. A fed fish still gains
+    -- 0.0008/s, so every tank reached the 7.5 rest threshold after about two
+    -- and a half hours and stayed there -- a single feed could not make it
+    -- lively again, because stress was untouched. Each bite now relieves a
+    -- little, so one feed click visibly changes what the tank does.
+    ["a meal relieves the stress that put a fish down"] = function()
+        local tank = sim.newTank(32)
+        local f = tank.fish[1]
+        -- The live save's exact state: past the rest trigger.
+        f.hunger, f.stress = 10, 7.49
+        sim.reactToMeal(f)
+        truthy(f.stress < 7.49, "one bite relieves some stress")
+        truthy(f.stress > 7.49 - 1, "but a single bite is not a reset")
+        -- A feed click scatters several pellets: the burst clears the band.
+        sim.reactToMeal(f)
+        sim.reactToMeal(f)
+        truthy(f.stress <= sim.STRESS_REST_EXIT, string.format(
+            "three bites drop below the rest exit: %.3f vs %.2f",
+            f.stress, sim.STRESS_REST_EXIT))
+    end,
+
+    -- And the relief runs through the real path, not only the helper: a pellet
+    -- actually eaten in the tank has to lower stress too.
+    ["eating a pellet in the tank relieves stress"] = function()
+        local tank = sim.newTank(33)
+        tank.fish = { tank.fish[1] }
+        local f = tank.fish[1]
+        f.hunger, f.energy, f.stress = 9, 10, 7.0
+        f.x, f.y = 0.5, 0.5
+        tank.food = { { x = 0.5, y = 0.5, life = 60, size = 1 } }
+        tank.foodRev = (tank.foodRev or 0) + 1
+        sim.step(tank, 0.5, { night = false, realDt = 0.5 })
+        same(#tank.food, 0, "the pellet was eaten")
+        truthy(f.stress < 7.0, "and the meal took stress off, got "
+            .. tostring(f.stress))
+    end,
+
+    -- The shop has no purchase cap and a fish costs 200 sand dollars while an
+    -- idle tank earns one a minute, so sixty fish is an evening's work. Measured
+    -- against the host's per-callback execution quota the vector view died at
+    -- sixty -- the callback aborted and the card went blank. The renderer now
+    -- stops at FISH_DRAW_CAP; the tank keeps every fish.
+    ["the draw cap sits below the count that kills the callback"] = function()
+        -- 59 rendered, 60 aborted, measured on the real preview budget. The
+        -- shipping host budget is narrower, so the cap keeps a margin.
+        truthy(sim.FISH_DRAW_CAP < 59, string.format(
+            "the cap must stay under the measured failure point: %d",
+            sim.FISH_DRAW_CAP))
+        truthy(sim.FISH_DRAW_CAP >= 30,
+            "but it must not truncate a tank a player plausibly builds")
+    end,
+
+    -- And owning more than the cap is still legal: the simulation runs every
+    -- fish, only the drawing stops.
+    ["a tank can hold more fish than the renderer draws"] = function()
+        local tank = sim.newTank(41)
+        tank.sd = 1000000
+        while #tank.fish < sim.FISH_DRAW_CAP + 10 do sim.buy(tank, "fish") end
+        truthy(#tank.fish > sim.FISH_DRAW_CAP,
+            "the tank holds more than the cap")
+        -- Every one of them still ticks.
+        local before = {}
+        for index = 1, #tank.fish do before[index] = tank.fish[index].hunger end
+        sim.step(tank, 0.5, { night = false, realDt = 0.5 })
+        local moved = 0
+        for index = 1, #tank.fish do
+            if tank.fish[index].hunger > before[index] then moved = moved + 1 end
+        end
+        same(moved, #tank.fish, "every fish, drawn or not, is still simulated")
+    end,
+
+    -- Critters had no draw cap at all. `persist.load` accepts 999 of each of the
+    -- five kinds and creative mode sells them free, so a legal save could ask
+    -- one callback for five thousand animals -- the same quota death the fish
+    -- cap exists to prevent, and worse, because a critter costs more primitives
+    -- than a fish.
+    ["the critter roster fits the same ceiling as the fish"] = function()
+        local tank = sim.newTank(43)
+        tank.creative = true
+        for index = 1, 60 do sim.buy(tank, "snail") end
+        local drawnFish, perKind = sim.planDraw(tank)
+        local total = drawnFish
+        for _, n in pairs(perKind) do total = total + n end
+        same(total, sim.ANIMAL_DRAW_CAP,
+            "the roster spends the whole ceiling and not one animal more")
+        truthy((perKind.snail or 0) < 60,
+            "sixty snails cannot all be drawn in one callback")
+    end,
+
+    -- Every species stays visible when one kind dominates. Filling the roster in
+    -- list order gave all 46 critter slots to the kind bought first: a save with
+    -- 999 snails and one crab drew 46 snails and no crab, which reads as a
+    -- broken tank rather than a full one.
+    ["a dominant kind does not crowd out the others"] = function()
+        local tank = sim.newTank(47)
+        tank.creative = true
+        for index = 1, 100 do sim.buy(tank, "snail") end
+        sim.buy(tank, "crab")
+        sim.buy(tank, "octopus")
+        local _, perKind = sim.planDraw(tank)
+        truthy((perKind.snail or 0) > 0, "the many are drawn")
+        same(perKind.crab, 1, "the one crab is drawn")
+        same(perKind.octopus, 1, "the one octopus is drawn")
+    end,
+
+    -- Fish are admitted first, so a fish-only tank draws exactly what it drew
+    -- before the shared ceiling existed.
+    ["a fish-only tank draws its full fish cap"] = function()
+        local tank = sim.newTank(44)
+        tank.sd = 1000000
+        while #tank.fish < sim.FISH_DRAW_CAP do sim.buy(tank, "fish") end
+        local drawnFish, perKind = sim.planDraw(tank)
+        same(drawnFish, sim.FISH_DRAW_CAP, "every fish under the cap is drawn")
+        same(next(perKind), nil, "and no critter is invented")
+    end,
+
+    -- A tank full of fish must still show its critters. With fish admitted
+    -- first and no floor, 48 fish took every slot and three snails vanished from
+    -- a tank that still owned them.
+    ["a full fish tank still shows its critters"] = function()
+        local tank = sim.newTank(48)
+        tank.creative = true
+        while #tank.fish < sim.FISH_DRAW_CAP do sim.buy(tank, "fish") end
+        sim.buy(tank, "snail")
+        sim.buy(tank, "crab")
+        local drawnFish, perKind = sim.planDraw(tank)
+        same(perKind.snail, 1, "the snail is drawn")
+        same(perKind.crab, 1, "the crab is drawn")
+        truthy(drawnFish >= sim.FISH_DRAW_CAP - sim.CRITTER_DRAW_FLOOR,
+            "and the fish keep their cap minus the critter floor")
+    end,
+
+    -- The overflow is a drawing limit, not a simulation one: a save carrying
+    -- more critters than the ceiling still ticks all of them.
+    ["a tank can hold more critters than the renderer draws"] = function()
+        local tank = sim.newTank(45)
+        tank.creative = true
+        for index = 1, 70 do sim.buy(tank, "crab") end
+        local _, perKind = sim.planDraw(tank)
+        truthy((perKind.crab or 0) < 70,
+            "the roster drops crabs past the ceiling")
+        local before = {}
+        for index = 1, #tank.critters do
+            before[index] = tank.critters[index].hunger
+        end
+        sim.step(tank, 0.5, { night = false, realDt = 0.5 })
+        local moved = 0
+        for index = 1, #tank.critters do
+            if tank.critters[index].hunger > before[index] then
+                moved = moved + 1
+            end
+        end
+        same(moved, #tank.critters,
+            "every critter, drawn or not, is still simulated")
+    end,
+
+    -- The roster is stable across frames for a tank that is not changing: an
+    -- animal that flickered in and out as the planner ran would read as a
+    -- stutter, not a cap.
+    ["the same tank plans the same roster twice"] = function()
+        local tank = sim.newTank(46)
+        tank.creative = true
+        for index = 1, 30 do sim.buy(tank, "urchin") end
+        for index = 1, 30 do sim.buy(tank, "fish") end
+        local fishA, kindA = sim.planDraw(tank)
+        local fishB, kindB = sim.planDraw(tank)
+        same(fishA, fishB, "fish count holds")
+        for kind, n in pairs(kindA) do
+            same(kindB[kind], n, "kind count holds: " .. tostring(kind))
+        end
     end,
 
 }

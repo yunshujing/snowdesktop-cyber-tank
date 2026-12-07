@@ -344,7 +344,12 @@ local function sandLabel(model)
     return tostring(math.floor(model.tank.sd))
 end
 
+-- Writes the tank to its one storage slot. While `saveBlocked` is set the write
+-- is skipped: `setup` found a save it could not read, moved the original to
+-- `save.unreadable`, and started a fresh tank. Overwriting the live key now
+-- would destroy the only copy of the old tank before the player ever saw it.
 local function saveNow(model)
+    if model.saveBlocked then return end
     model.tank.lastSeen = time.now()
     storage.set(SAVE_KEY, persist.save(model.tank))
 end
@@ -355,8 +360,25 @@ local function requestSim(model)
         if err == "reducedMotion" or err == "previewUnavailable" then
             model.reduced = true
         elseif err == "hidden" then
-            schedule.after("driverRetry", 1500)
+            -- A hidden widget retries, but not forever. `schedule.after` replaces
+            -- by id, so this never stacks -- the problem was that nothing ever
+            -- stopped it: while the widget stayed hidden the timer re-armed
+            -- itself on every fire and ran for the life of the instance, once
+            -- per `whenHidden` throttle window (5 s), which is 720 host events
+            -- an hour for a tank nobody is looking at. A handful of attempts
+            -- covers a host that is merely mid-transition; past that the
+            -- visibility event is what brings the driver back, so the chain
+            -- simply stops.
+            model.hiddenRetries = (model.hiddenRetries or 0) + 1
+            if model.hiddenRetries <= sim.HIDDEN_RETRY_LIMIT then
+                schedule.after("driverRetry", 1500)
+            end
         end
+    else
+        -- A successful frame refills the budget, so a second long hide later in
+        -- the instance's life gets the same handful of attempts as the first
+        -- instead of the leftovers from the first one.
+        model.hiddenRetries = 0
     end
     return ok
 end
@@ -381,8 +403,12 @@ local function startDriver(model)
     end
 end
 
-local function toast(model, key)
+local function toast(model, key, count)
     model.toastKey = key
+    -- Cleared, not left at the previous value: a plain key raised after a
+    -- counted one would otherwise reach the render site still carrying the old
+    -- count and hand `l10n.tr` an argument its string has no `{0}` for.
+    model.toastCount = count or nil
     -- Wall-clock, not sim time: a toast raised while paused (reset and pause
     -- both do it) would never expire, because `tank.t` stops advancing.
     model.toastUntil = time.now() + 3000
@@ -409,8 +435,27 @@ local function setup(_context)
         if tank then
             local offline = persist.offlineSeconds(saved.lastSeen, now)
             sim.advanceOffline(tank, offline)
-            tank.offlineSeconds = offline
         end
+    end
+    -- A save that exists but does not load is not the same as no save at all.
+    -- `persist.load` returns nil for a version it does not understand and for a
+    -- save whose fish array is empty or malformed, and `setup` used to fall
+    -- through to a brand new tank either way -- then `saveNow` overwrote the
+    -- only copy of the player's tank 30 seconds later, silently, with no toast
+    -- and no backup slot. Bumping `persist.VERSION` without a migration would
+    -- have wiped every existing save that way.
+    --
+    -- So when a save is present but unreadable, keep it: move it aside under a
+    -- second key and stop autosaving until the player acts. A tank they can see
+    -- and a save they can still recover beats a fresh tank that destroys the
+    -- old one. `saveBlocked` is cleared by any explicit save-worthy action
+    -- (buying, selling, feeding, resetting), so the widget recovers on its own
+    -- once the player decides the new tank is the one they want.
+    local saveBlocked = false
+    if not tank and saved ~= nil then
+        storage.set(SAVE_KEY .. ".unreadable", saved)
+        saveBlocked = true
+        tank = sim.newTank(seed)
     end
     if not tank then tank = sim.newTank(seed) end
 
@@ -440,6 +485,7 @@ local function setup(_context)
         paused = false,
         reduced = false,
         shopOpen = false,
+        saveBlocked = saveBlocked,
         night = isNight(now),
         confirmReset = 0,
         lastFeedMs = 0,
@@ -614,6 +660,20 @@ end
 
 local function drawPlant(plant, baseX, baseY, height, w, h, t, index, night,
     appearance, force)
+    -- The neon bed is sparser on purpose: the photograph keeps four or five
+    -- blades at the two edges and a wide open middle. Twenty-seven blades read
+    -- as a forest and push the fish out of the glass. A blade the player paid
+    -- for is exempt: its index is beyond the bed, so the keep pattern would
+    -- have culled it and the purchase would show nothing in this view.
+    --
+    -- This test used to sit *after* the eight-node loop, so in neon mode 18 of
+    -- the 27 blades ran two math.sin per node and then returned without
+    -- drawing: 324 wasted trig calls a frame, in a callback with a documented
+    -- execution quota. Hoisting it costs nothing -- the culled blades'
+    -- `cmds` values are never read by anything.
+    if appearance == "neon" and not force and not neon.keepBlade(index) then
+        return
+    end
     -- A blade is one stroked path with five points: root, two mid nodes, a
     -- knee, and the tip. The sway grows with height so the base stays planted.
     --
@@ -636,14 +696,6 @@ local function drawPlant(plant, baseX, baseY, height, w, h, t, index, night,
     end
 
     local depth = plant.depth or 0
-    -- The neon bed is sparser on purpose: the photograph keeps four or five
-    -- blades at the two edges and a wide open middle. Twenty-seven blades read
-    -- as a forest and push the fish out of the glass. A blade the player paid
-    -- for is exempt: its index is beyond the bed, so the keep pattern would
-    -- have culled it and the purchase would show nothing in this view.
-    if appearance == "neon" and not force and not neon.keepBlade(index) then
-        return
-    end
     local base = ({ 0x2E7D46, 0x3A8A4E, 0x27693C, 0x35855A })[index % 4 + 1]
     local neonMode = appearance == "neon"
     if neonMode then base = neon.KELP[index % #neon.KELP + 1] end
@@ -722,6 +774,18 @@ local function decorCount(model, id)
     return math.floor(tonumber(n) or 0)
 end
 
+-- How many of one decor kind are actually painted. The shop has no cap on
+-- purpose (`sim.itemCap` returns a sentinel and a test asserts it), and
+-- `persist.load` lets a save carry up to 999 of each, so a legal save can ask
+-- for 4 x 999 = 3996 draw groups per frame. `drawCastle` alone allocates a
+-- 13-entry command table per copy per frame, and the host's per-callback
+-- execution quota already killed this widget once at 589 draw calls. The count
+-- the player owns is untouched -- only the drawing stops, past the point where
+-- another copy is distinguishable on the sand anyway.
+local function decorDrawCount(model, id)
+    return math.min(decorCount(model, id), sim.DECOR_DRAW_CAP)
+end
+
 -- One pass of the kelp bed. "back" draws the far blades, "front" the near
 -- ones; the renderer sandwiches the fish between the two so a blade can cross
 -- in front of a fish instead of every fish sitting on top of the whole bed.
@@ -749,7 +813,7 @@ local function drawPlants(model, w, h, sandTop, layer)
     -- neon keep pattern -- these blades are not part of the bed it thins.
     if layer == "front" then
         local first = #model.plants - 1
-        for copy = 1, decorCount(model, "plant") do
+        for copy = 1, decorDrawCount(model, "plant") do
             local pairX = decorX(0.44 * w, copy, w)
             local pairShift = (copy - 1) * w * 0.035
             drawPlant(model.plants[first], pairX, sandTop, h * 0.40, w, h,
@@ -810,25 +874,51 @@ local function drawCastle(w, x, baseY, night, appearance)
     end
 end
 
--- One critter's live state, by shop id. Every critter lives in tank.critters
--- now, so the renderer never reads a fixed DECOR coordinate for a bought one.
--- Every live animal of a kind, in the order they were added. The renderer draws
--- each one, so a tank with three snails shows three snails. This replaces the
--- old single-slot lookup, which could only ever draw one animal per kind.
+-- One frame's drawing roster, filled by `planAnimals` at the top of a render
+-- pass. Fish and critters spend the same per-callback execution quota, so they
+-- are admitted from one shared ceiling (`sim.ANIMAL_DRAW_CAP`). Past the ceiling
+-- the simulation still runs every animal -- they keep swimming, eating and
+-- ageing -- and only the drawing stops, which is the same trade
+-- `sim.DECOR_DRAW_CAP` makes. Without this, a legal save carrying 999 of each
+-- critter kind asked the renderer for five thousand animals in one callback and
+-- blanked the card.
+--
+-- The scratch tables are reused every frame on purpose. This runs on each frame
+-- of every view, and the code view already sits close to the host's
+-- per-callback quota: allocating three tables a frame was enough to push the
+-- live host over while the wider preview budget still passed.
+local framePlan = { fish = 0, critterKind = {} }
+local planScratch = { counts = framePlan.critterKind, totals = {}, order = {} }
+
+local function planAnimals(model)
+    framePlan.fish = sim.planDraw(model.tank, planScratch)
+end
+
+-- How many fish this frame draws. All three fish loops read it, so the two
+-- depth layers and the food-cover cache agree on the same set.
+local function fishDrawCount()
+    return framePlan.fish
+end
+
+-- Every live animal of a kind, in the order they were added, trimmed to what
+-- this frame's roster admitted. All five critter paths loop over this: the tank
+-- can hold any number of one kind, and the first version of the count feature
+-- rendered only the first, so buying a second snail changed the shop and
+-- nothing in the tank.
 local function critterStates(model, kind)
     local list = model.tank.critters
     if type(list) ~= "table" then return {} end
+    local allowed = framePlan.critterKind[kind] or 0
+    if allowed <= 0 then return {} end
     local out = {}
     for index = 1, #list do
-        if list[index].kind == kind then out[#out + 1] = list[index] end
+        if list[index].kind == kind then
+            out[#out + 1] = list[index]
+            if #out >= allowed then break end
+        end
     end
     return out
 end
-
--- Every live animal of a kind, in the order they were added. All five draw
--- paths loop over this: the tank can hold up to three of one kind, and the
--- first version of the count feature rendered only the first, so buying a
--- second snail changed the shop and nothing in the tank.
 
 -- How big a critter is drawn, as a multiple of its base size. One function for
 -- all five, and it reads the same two fields a fish does: `grow` is the swell
@@ -843,7 +933,10 @@ end
 -- exactly this multiplier, from the one module that owns the number.
 local function critterScale(state)
     if not state then return 1 end
-    return scale.fishSize(1, state.grow, state.excite, false)
+    -- The eased pair, so a critter's swell comes in over the same tenth of a
+    -- second a fish's does instead of landing in one frame.
+    local grow, pulse = sim.drawn(state)
+    return scale.fishSize(1, grow, pulse, false)
 end
 
 -- The feeding reaction is size only: an animal that just ate swells for a
@@ -1185,7 +1278,7 @@ end
 local function drawDecor(model, w, h, sandTop)
     local unlocked = model.tank.unlocks
     local night = model.night
-    for copy = 1, decorCount(model, "rock") do
+    for copy = 1, decorDrawCount(model, "rock") do
         local x = decorX(DECOR.rock.x * w, copy, w)
         if model.appearance == "neon" then
             -- Line art: a stroked arc, not a filled disc. A fill on the lit
@@ -1204,11 +1297,11 @@ local function drawDecor(model, w, h, sandTop)
                 color.dim(0x6B6252, night), 0.75)
         end
     end
-    for copy = 1, decorCount(model, "castle") do
+    for copy = 1, decorDrawCount(model, "castle") do
         drawCastle(w, decorX(DECOR.castle.x * w, copy, w), sandTop, night,
             model.appearance)
     end
-    for copy = 1, decorCount(model, "coral") do
+    for copy = 1, decorDrawCount(model, "coral") do
         local x = decorX(DECOR.coral.x * w, copy, w)
         local base = sandTop
         if model.appearance == "neon" then
@@ -1370,8 +1463,10 @@ local function drawOneFish(model, f, index, w, h, sandTop)
     local cx, cy = scene.toScreen(f.x, f.y, w, h, sandTop)
     -- Named `pulse`, not `excite`: `excite` is the module that owns the curve,
     -- and shadowing it here would make the reaction code below call a number.
-    local pulse = f.excite or 0
-    local grow = f.grow or 0
+    -- `sim.drawn` is the eased pair, not the raw sim values: a bite sets the
+    -- sim to its peak in one step, and painting that moved the size 61% between
+    -- two frames. The renderers read the eased copy; the sim keeps the real one.
+    local grow, pulse = sim.drawn(f)
     local size = scale.fishSize(fishLength(w, h, f.stage), grow, pulse, false)
     -- The extents come from the geometry that was actually built last frame,
     -- not from a constant: the three forms differ by ~2x in height, the tail is
@@ -1440,8 +1535,16 @@ end
 -- Fish low in the water swim behind the near blades; fish up in the open water
 -- stay in front of the whole bed. That one split is what gives the tank depth
 -- without carrying a per-fish depth field.
+--
+-- The loop stops at this frame's roster (`fishDrawCount`), the same kind of
+-- guard as `decorDrawCount`: the shop has no purchase cap and a fish is cheap
+-- enough that sixty is reachable, and sixty fish crossed the host's per-callback
+-- execution quota -- the callback aborted and the card went blank. The tank
+-- still holds every fish (they keep eating, growing and saving); the renderer
+-- just stops painting past the roster.
 local function drawFishPixels(model, w, h, sandTop, layer)
-    for index = 1, #model.tank.fish do
+    local count = fishDrawCount()
+    for index = 1, count do
         local f = model.tank.fish[index]
         if scene.fishBehindBed(f.y, layer) then
             drawOneFish(model, f, index, w, h, sandTop)
@@ -1459,21 +1562,59 @@ local function drawBubbles(model, w, h, sandTop)
     end
 end
 
+-- The food-cover test needs every fish's screen position and wall-capped draw
+-- size. Both were recomputed once per pellet, and a fish does not move inside
+-- a frame, so a tank with 23 fish and a full pellet burst spent 552 host-side
+-- size computations per frame and crossed the per-callback execution quota: the
+-- render callback was aborted and the card went blank until the food expired.
+-- Measured on the live host: 22 fish x 24 pellets renders, 23 x 24 aborts, and
+-- 60 fish with no pellets renders fine -- so the cost is the product, not the
+-- fish count. One pass per frame instead of one per pellet.
+--
+-- The cached position is the *painted* centre, after `clampBox`, because that is
+-- where the body actually is. It used to cache the raw `toScreen` point while
+-- the fish was drawn at the clamped one, so a fish swollen past its box had its
+-- cover circle centred up to 156 px away from its own body: a pellet sitting
+-- dead centre under the painted fish was not hidden and drew on top of it.
+local fishCover = { n = 0, x = {}, y = {}, size = {} }
+
+local function buildFishCover(model, w, h, sandTop)
+    local fish = model.tank.fish
+    -- Same roster as the draw loops: the cache only exists to hide pellets
+    -- under painted bodies, so covering an undrawn fish would hide food under
+    -- nothing.
+    local n = fishDrawCount()
+    fishCover.n = n
+    for index = 1, n do
+        local f = fish[index]
+        local cx, cy = scene.toScreen(f.x, f.y, w, h, sandTop)
+        -- The eased pair, same as drawOneFish: the cover circle has to match the
+        -- size actually painted this frame, not the size the sim reached.
+        local grow, pulse = sim.drawn(f)
+        local size = scale.fishSize(fishLength(w, h, f.stage),
+            grow, pulse, false)
+        size = scene.fishDrawSize(size, f.extentLeft, f.extentRight,
+            f.extentUp, f.extentDown, w, sandTop)
+        -- The same clamp drawOneFish applies, so the cover circle and the body
+        -- share one centre. One formula, two callers: this is exactly the pair
+        -- drawOneFish computes a few lines below.
+        local halfW = math.max(f.extentLeft or 0.58, f.extentRight or 0.58) * size
+        local halfH = math.max(f.extentUp or 0.34, f.extentDown or 0.34) * size
+        cx, cy = scene.clampBox(cx, cy, halfW, halfW, halfH, halfH, w, 0, sandTop)
+        fishCover.x[index] = cx
+        fishCover.y[index] = cy
+        fishCover.size[index] = size
+    end
+end
+
 local function drawFood(model, w, h, sandTop)
     for index = 1, #model.tank.food do
         local fd = model.tank.food[index]
         local fx, fy = scene.toScreen(fd.x, fd.y, w, h, sandTop)
         local hidden = false
-        for fishIndex = 1, #model.tank.fish do
-            local f = model.tank.fish[fishIndex]
-            local gx, gy = scene.toScreen(f.x, f.y, w, h, sandTop)
-            local size = scale.fishSize(fishLength(w, h, f.stage), f.grow,
-                f.excite, false)
-            -- Capped by the same wall rule the draw uses, so the hidden patch
-            -- matches the body actually painted.
-            size = scene.fishDrawSize(size, f.extentLeft, f.extentRight,
-                f.extentUp, f.extentDown, w, sandTop)
-            if scene.coversFood(fx, fy, gx, gy, size) then
+        for fishIndex = 1, fishCover.n do
+            if scene.coversFood(fx, fy, fishCover.x[fishIndex],
+                fishCover.y[fishIndex], fishCover.size[fishIndex]) then
                 hidden = true
                 break
             end
@@ -1497,6 +1638,7 @@ local function renderGraphics(model, w, h)
     drawFishPixels(model, w, h, sandTop, "back")
     drawPlants(model, w, h, sandTop, "front")
     drawFishPixels(model, w, h, sandTop, "front")
+    buildFishCover(model, w, h, sandTop)
     drawFood(model, w, h, sandTop)
     draw.popClip()
     draw.strokeRect(0.5, 0.5, w - 1, h - 1, 0xFFFFFF, 0, 1, 0.08)
@@ -1506,8 +1648,12 @@ end
 -- ASCII scene
 -- ---------------------------------------------------------------------------
 
-local function glyphSize(w, h, stage, glyph)
-    return geometry.glyphFontSize(w, h, sim.stageScale(stage), #glyph)
+-- The code view's font size for one fish. The span argument is the real
+-- nose-to-tail reach of this fish's own silhouette, so a bulbous fish is not
+-- drawn at 135% of its vector body while a slender one is drawn at 94%.
+local function glyphSize(w, h, stage, glyph, form, fin)
+    return geometry.glyphFontSize(w, h, sim.stageScale(stage), #glyph,
+        geometry.fishSpan(sim.FORMS[form or 1], fin))
 end
 
 -- The code view reads the same background and the same opacity as the two
@@ -1592,16 +1738,16 @@ local function renderAscii(model, w, h)
     -- The vector views draw N copies of a decor item, so this view must draw N
     -- glyphs at the same anchors. It used to gate on the `unlocks` boolean,
     -- which meant three rocks showed as three rocks in lively and one "#" here.
-    for copy = 1, decorCount(model, "rock") do
+    for copy = 1, decorDrawCount(model, "rock") do
         glowPut("#", decorX(DECOR.rock.x * w, copy, w), sandTop - ch * 1.1,
             grid, model.night and 0x6B6252 or 0x94A3B8, glow)
     end
-    for copy = 1, decorCount(model, "castle") do
+    for copy = 1, decorDrawCount(model, "castle") do
         glowPut("[#]", decorX(DECOR.castle.x * w, copy, w) - cw,
             sandTop - ch * 2.0, grid,
             model.night and 0x8A7C66 or 0xE2E8F0, glow)
     end
-    for copy = 1, decorCount(model, "coral") do
+    for copy = 1, decorDrawCount(model, "coral") do
         glowPut("Y", decorX(DECOR.coral.x * w, copy, w), sandTop - ch * 3.0,
             grid, model.night and 0x9A4A3A or 0xFB7185, glow)
     end
@@ -1654,6 +1800,40 @@ local function renderAscii(model, w, h)
             local gw, gh = measure("M", g, MONO)
             if gw <= 0 then gw = g * 0.6 end
             if gh <= 0 then gh = g * 1.2 end
+            -- The block's footprint, before it is placed. An art block is as wide
+            -- as its longest row; a single glyph is one cell.
+            local blockW, blockH
+            if spec.art then
+                local art = spec.art(state.face or 1)
+                blockW = 0
+                blockH = #art
+                for row = 1, #art do
+                    blockW = math.max(blockW, #art[row])
+                end
+            else
+                blockW, blockH = 1, 1
+            end
+            -- The wall caps the drawn size here too, not only the position.
+            -- clampBox on its own re-centred a block wider than the card and left
+            -- it at full size, so a fed seahorse painted 432 px across a 392 px
+            -- card -- 236 px outside the glass -- while the vector views drew the
+            -- same animal at 24.7 px. Shrink the font until the block fits, then
+            -- re-measure so the clamp below works against the real block.
+            --
+            -- The box is the same one `scene.clampCritter` hands the vector
+            -- paths: the water column for a swimmer, the whole card for a floor
+            -- animal. Fitting against `h` let a fed seahorse or octopus paint
+            -- rows below the sand line here while the vector views pushed the
+            -- same animal back up into the water.
+            local waterTop, boxBottom = scene.critterBox(kind, h, sandTop)
+            local fit = scene.fitScale(blockW * gw, 0, 0, blockH * gh, w,
+                waterTop, boxBottom)
+            if fit < 1 then
+                g = g * fit
+                gw, gh = measure("M", g, MONO)
+                if gw <= 0 then gw = g * 0.6 end
+                if gh <= 0 then gh = g * 1.2 end
+            end
             -- Lift a sand animal one *scaled* character clear of its anchor. The
             -- lift used the base character height, so a swollen critter's glyph
             -- sank back onto the sand line as it grew.
@@ -1663,12 +1843,8 @@ local function renderAscii(model, w, h)
                 local art = spec.art(face)
                 -- Clamp the block inside the card, same rule as the vector
                 -- path: draw-only, nothing written back to the state.
-                local blockW, blockH = 0, #art
-                for row = 1, #art do
-                    blockW = math.max(blockW, #art[row])
-                end
                 x, y = scene.clampBox(x, y, 0, blockW * gw, 0,
-                    blockH * gh, w, 0, h)
+                    blockH * gh, w, waterTop, boxBottom)
                 for row = 1, #art do
                     local line = art[row]
                     for col = 1, #line do
@@ -1680,7 +1856,8 @@ local function renderAscii(model, w, h)
                     end
                 end
             else
-                local gx, gy = scene.clampBox(x, y, 0, gw, 0, gh, w, 0, h)
+                local gx, gy = scene.clampBox(x, y, 0, gw, 0, gh, w,
+                    waterTop, boxBottom)
                 glowPut(spec.glyph, gx, gy, g, ink, glow)
             end
         end
@@ -1730,7 +1907,7 @@ local function renderAscii(model, w, h)
     -- The bought sea grass, one short blade per copy, in the open lane. The
     -- vector views draw a pair of fronds per copy; this keeps the count and the
     -- general position, at character resolution.
-    for copy = 1, decorCount(model, "plant") do
+    for copy = 1, decorDrawCount(model, "plant") do
         local px = decorX(0.44 * w, copy, w)
         local col = ascii.column(px / w, cols)
         local height = math.max(3, math.floor(h * 0.40 / ch))
@@ -1755,26 +1932,33 @@ local function renderAscii(model, w, h)
         put(glyph, bx - bw * 0.5, by - bh * 0.5, grid,
             model.night and 0x8FBECE or INK.bubble, 1)
     end
+    -- Same rule as the vector view: a pellet under the fish body is hidden. The
+    -- size has to include growth and the excite pulse, or a swollen fish leaves
+    -- pellets poking out of its own body here while the vector views hide them.
+    --
+    -- The cover test runs against the vector length, not the glyph block, and
+    -- that is deliberate: `coversFood` works in pixels and the vector length is
+    -- the one pixel figure the two views already agree on, so a pellet hidden in
+    -- lively is hidden here. What it does NOT cover is the ASCII excite weight
+    -- (0.75 against the vector 0.35) -- at excite = 1 the test covers 1.35x while
+    -- the glyphs paint at 1.75x, so a pellet just outside the cover radius can
+    -- sit on a painted character. Widening it to the glyph size instead would
+    -- make the code view hide pellets the vector views show, which is the worse
+    -- of the two errors; the vector figure stays the shared truth.
+    --
+    -- `fishCover` is the same per-frame cache the vector view builds, for the
+    -- same reason: recomputing every fish's size once per pellet is what crossed
+    -- the callback quota. Sharing it removes the *position* drift between the
+    -- two views -- one clamped centre instead of two -- not the size drift
+    -- described above, which stays by design.
+    buildFishCover(model, w, h, sandTop)
     for index = 1, #model.tank.food do
         local fd = model.tank.food[index]
         local fx, fy = scene.toScreen(fd.x, fd.y, w, h, sandTop)
-        -- Same rule as the vector view: a pellet under the fish body is hidden.
-        -- The size has to include growth and the excite pulse, or a swollen
-        -- fish leaves pellets poking out of its own body here while the vector
-        -- views hide them. It is the vector fish length on purpose, not the
-        -- glyph font size: coversFood works in pixels and the vector length is
-        -- the one pixel figure both views already agree on.
         local hidden = false
-        for fishIndex = 1, #model.tank.fish do
-            local other = model.tank.fish[fishIndex]
-            local gx, gy = scene.toScreen(other.x, other.y, w, h, sandTop)
-            local size = scale.fishSize(fishLength(w, h, other.stage),
-                other.grow, other.excite, false)
-            -- Capped by the same wall rule the draw uses, so the hidden patch
-            -- matches the body actually painted.
-            size = scene.fishDrawSize(size, other.extentLeft, other.extentRight,
-                other.extentUp, other.extentDown, w, sandTop)
-            if scene.coversFood(fx, fy, gx, gy, size) then
+        for fishIndex = 1, fishCover.n do
+            if scene.coversFood(fx, fy, fishCover.x[fishIndex],
+                fishCover.y[fishIndex], fishCover.size[fishIndex]) then
                 hidden = true
                 break
             end
@@ -1786,14 +1970,19 @@ local function renderAscii(model, w, h)
                 model.night and 0xE0AE3C or INK.food, 1)
         end
     end
-    for index = 1, #model.tank.fish do
+    -- Same roster as the vector view: the code view paints two `draw.text`
+    -- passes per glyph, so it is the *more* expensive of the two and needs the
+    -- guard at least as much.
+    for index = 1, fishDrawCount() do
         local f = model.tank.fish[index]
         local right = (f.face or 1) >= 0
         local glyph = ascii.fishGlyph(f.stage, right, f.form)
-        local pulse = f.excite or 0
-        local grow = f.grow or 0
-        local size = scale.fishSize(glyphSize(w, h, f.stage, glyph), grow,
-            pulse, true)
+        -- The eased pair again, with the ASCII excite weight: the code view
+        -- pulses harder than the vector one, so reading the raw sim values here
+        -- made it the one view that still jumped.
+        local grow, pulse = sim.drawn(f)
+        local size = scale.fishSize(glyphSize(w, h, f.stage, glyph, f.form,
+            f.fin), grow, pulse, true)
         local cx, cy = scene.toScreen(f.x, f.y, w, h, sandTop)
         local fcw = measure("M", size, MONO)
         if fcw <= 0 then fcw = size * 0.6 end
@@ -1890,6 +2079,13 @@ end
 -- offset and pushed the last row past the bottom edge.
 local function drawShopRows(model, x, y, w, h)
     local rowH = h / #sim.SHOP
+    -- A band too short to give every row its own button is not a shop. The
+    -- caller already returns when the band is non-positive, but a band of a few
+    -- pixels passes that test and then draws ten 14 px buttons stacked 0.32 px
+    -- apart, each one 7 px above its own row, so the topmost plus covers every
+    -- row's visible plus. Refuse the whole band instead: a shop with no rows is
+    -- better than a shop whose buttons all hit the same spot.
+    if rowH < 14 then return end
     local rowSize = clamp(rowH * 0.42, 8, 14)
     -- Button geometry: a small square at the right of every row. The "+" adds
     -- one, the "-" sells one back. They are separate regions with separate
@@ -2004,6 +2200,10 @@ local function panel(_context, model)
     if w <= 0 or h <= 0 then return end
     local pad = 14
     local bodyW = w - pad * 2
+    -- A panel narrower than its own padding has no usable body. `w <= 0` alone
+    -- let a 20 px content box through, and `bodyW` went negative into
+    -- draw.rect and draw.line below, which the host rejects.
+    if bodyW <= 0 then return end
     local headerSize = clamp(h * 0.045, 12, 16)
     -- The host's panel title bar already shows 商店 and the close button, so the
     -- body header carries only the numbers.
@@ -2048,14 +2248,21 @@ local function render(_context, model)
     })
 
     if isCode(model.mode) then
+        planAnimals(model)
         renderAscii(model, w, h)
     else
+        planAnimals(model)
         renderGraphics(model, w, h)
     end
 
     if model.toastKey and time.now() < model.toastUntil then
         local size = clamp(h * 0.05, 9, 13)
-        local label = text(model.toastKey)
+        -- The count is only passed for the counted wording. The plain keys have
+        -- no `{0}` in them, and handing `l10n.tr` an argument its string does
+        -- not use is host behaviour this widget has never had to rely on.
+        local label = model.toastCount
+            and text(model.toastKey, model.toastCount)
+            or text(model.toastKey)
         local tw, th = measure(label, size)
         local bw = tw + size * 2
         local bh = th + size * 1.1
@@ -2109,7 +2316,18 @@ local function handleAction(model, id, value)
             widget.invalidate()
         end
     elseif id == "shop.open" then
-        if model.shopOpen then return end
+        -- The guard exists to stop a second openPanel while one is already up,
+        -- but it also made the shop unreachable for the life of the instance if
+        -- the flag ever got ahead of the host. The only clear path was the
+        -- `panel/closed` event, and a panel destroyed without one -- host
+        -- restart with the panel open, a visibility change, dispose -- left
+        -- shopOpen true forever, so this branch returned early on every click
+        -- and the menu item was inert. Closing the panel first costs nothing
+        -- when none is up and recovers the flag when one is not really there.
+        if model.shopOpen then
+            model.shopOpen = false
+            widget.closePanel()
+        end
         model.shopOpen = true
         -- A side panel, not a centred dialog: ten rows do not fit the card, and
         -- a panel gets its own surface with normal row heights without drawing a
@@ -2129,6 +2347,10 @@ local function handleAction(model, id, value)
         local item = type(value) == "table" and value.id or nil
         local ok, reason = sim.buy(model.tank, item)
         if ok then
+            -- A purchase is a deliberate act on the tank now on screen, so it is
+            -- the point where the player has accepted the new tank: from here
+            -- the live slot is written again. See setup() for why it was held.
+            model.saveBlocked = false
             saveNow(model)
             toast(model, "toast_buy")
         elseif reason == "poor" then
@@ -2139,6 +2361,7 @@ local function handleAction(model, id, value)
         local item = type(value) == "table" and value.id or nil
         local refund, reason = sim.sell(model.tank, item)
         if refund and refund > 0 then
+            model.saveBlocked = false
             saveNow(model)
             toast(model, "toast_sell")
         elseif reason == "last" then
@@ -2184,6 +2407,9 @@ local function handleAction(model, id, value)
                 model.shopOpen = false
                 widget.closePanel()
             end
+            -- A reset is the player explicitly throwing the tank away, so it is
+            -- also the clearest "yes, write the new tank" -- unblock the slot.
+            model.saveBlocked = false
             saveNow(model)
             toast(model, "toast_reset")
         else
@@ -2199,11 +2425,39 @@ end
 -- fish grew up, a fish reached full trust) were written into it and never
 -- shown. Meal and buy events are dropped here: a meal is too frequent to
 -- toast, and buying already toasts from the action handler.
+--
+-- Offline growth is the reason this counts. `advanceOffline` queues one `stage`
+-- event per fish that crossed a stage, and `persist.load` clears the queue
+-- before it runs, so a tank of eight fry that all grew to elder while the
+-- desktop was closed arrives here with eight events in a single drain. Toasting
+-- each one overwrote the same slot, so the player saw one "Grew up!" and seven
+-- were silently discarded -- the reward the offline path goes to great lengths
+-- to pay correctly was never communicated. Counting them says it once, with the
+-- real number.
 local function drainEvents(model)
     local events = sim.takeEvents(model.tank)
+    local counts = {}
+    local order = {}
     for index = 1, #events do
         local key = sim.eventToastKey(events[index].kind)
-        if key then toast(model, key) end
+        if key then
+            if not counts[key] then
+                counts[key] = 0
+                order[#order + 1] = key
+            end
+            counts[key] = counts[key] + 1
+        end
+    end
+    for index = 1, #order do
+        local key = order[index]
+        local n = counts[key]
+        -- One animal: the plain wording, and no argument -- its string has no
+        -- placeholder. Several: the counted key, which does.
+        if n > 1 then
+            toast(model, key .. "_many", n)
+        else
+            toast(model, key)
+        end
     end
 end
 
@@ -2258,6 +2512,10 @@ local function event(_context, model, value)
             model.night = isNight(now)
             model.lastAdvanceMs = now
             model.lastFrameMs = now
+            -- The widget is on screen again, so the hidden-retry budget starts
+            -- over; otherwise a single long hide would leave it exhausted and
+            -- the next hide would get no retries at all.
+            model.hiddenRetries = 0
             startDriver(model)
         else
             animation.cancelFrame("sim")

@@ -1,4 +1,5 @@
 local scene = module.require("modules/scene.lua")
+local geometry = module.require("modules/geometry.lua")
 
 local function near(actual, expected, tolerance, label)
     if math.abs(actual - expected) > tolerance then
@@ -217,11 +218,117 @@ return {
         end
     end,
 
+    -- The declared envelope has to cover what the draw code actually reaches,
+    -- in BOTH branches. The classic branch fills a silhouette; the neon branch
+    -- strokes the same outline, and a stroke is centred on its path, so it
+    -- reaches half its own width past where the fill stops. That half-width was
+    -- missing from four of the five animals, so `fitScale` shrank a neon
+    -- octopus until its *declared* box fitted and the painted arc still cleared
+    -- the water line by 8.9 px.
+    --
+    -- This test restates each animal's furthest reach as arithmetic taken from
+    -- the draw code, so it fails when the table drifts below the painting --
+    -- which the "silhouette fits the card" test above cannot do, because that
+    -- one compares the table against itself.
+    ["the declared envelope covers what the draw code reaches"] = function()
+        -- Octopus mantle: classic is a filled circle at y-0.05 with radius
+        -- 0.78; neon is an arc centred at y-0.10 with the same radius and a
+        -- stroke of max(1.4, 0.22*size), which adds half that width.
+        local octClassic = 0.05 + 0.78
+        local octNeon = 0.10 + 0.78 + (0.22 / 2)
+        truthy(scene.CRITTER_EXTENT.octopus.up >= octNeon,
+            string.format("octopus up %.2f must cover the neon arc %.3f",
+                scene.CRITTER_EXTENT.octopus.up, octNeon))
+        truthy(scene.CRITTER_EXTENT.octopus.up >= octClassic,
+            "and the classic circle")
+
+        -- Snail: shell centre is capR(0.39) + 0.72 above the foot, radius 1.00,
+        -- plus bob 0.05. Neon strokes the shell with max(1.4, 0.26*size) and
+        -- the foot caps with core = max(1.6, 0.30*size).
+        local snailUpClassic = 0.39 + 0.72 - 0.05 + 1.00
+        local snailUpNeon = snailUpClassic + (0.26 / 2)
+        local snailDownClassic = 0.39 * 0.92 + (0.78 * 0.16) / 2
+        local snailDownNeon = 0.39 + (0.30 / 2)
+        local snailLeftClassic = 1.05 + 0.39
+        local snailLeftNeon = snailLeftClassic + (0.30 / 2)
+        local s = scene.CRITTER_EXTENT.snail
+        truthy(s.up >= snailUpNeon, string.format(
+            "snail up %.2f must cover the neon shell %.3f", s.up, snailUpNeon))
+        truthy(s.up >= snailUpClassic, "and the classic shell")
+        truthy(s.down >= snailDownNeon, string.format(
+            "snail down %.2f must cover the neon cap %.3f",
+            s.down, snailDownNeon))
+        truthy(s.down >= snailDownClassic, "and the classic foot shadow")
+        truthy(s.left >= snailLeftNeon, string.format(
+            "snail left %.2f must cover the neon tail %.3f",
+            s.left, snailLeftNeon))
+        truthy(s.left >= snailLeftClassic, "and the classic tail")
+
+        -- Crab: the dome is an arc of radius 1.00 bodyR stroked with
+        -- max(1.2, 0.24*bodyR).
+        local crabUp = 1.00 + (0.24 / 2)
+        truthy(scene.CRITTER_EXTENT.crab.up >= crabUp, string.format(
+            "crab up %.2f must cover the neon dome %.3f",
+            scene.CRITTER_EXTENT.crab.up, crabUp))
+
+        -- Seahorse: with face = -1 the snout is the furthest left point, at
+        -- crown 0.16 + snout 0.62, stroked with core*0.46 where core is
+        -- max(2.2, 0.62*size).
+        local seaLeft = 0.16 + 0.62 + (0.62 * 0.46) / 2
+        truthy(scene.CRITTER_EXTENT.seahorse.left >= seaLeft, string.format(
+            "seahorse left %.2f must cover the snout %.4f",
+            scene.CRITTER_EXTENT.seahorse.left, seaLeft))
+
+        -- Urchin: spines reach 2.10 radii and the neon spine stroke is
+        -- max(1.0, 0.16*bodyR). At the 3.2 px floor the 1.0 px minimum
+        -- dominates, so the half-width in radii is largest there.
+        local urchinAtFloor = 2.10 + (1.0 / 2) / 3.2
+        truthy(scene.CRITTER_EXTENT.urchin.up >= urchinAtFloor, string.format(
+            "urchin %.2f must cover the spines at the small-body floor %.3f",
+            scene.CRITTER_EXTENT.urchin.up, urchinAtFloor))
+    end,
+
+    -- The code view shrinks a critter's glyph block until it fits, and it used
+    -- to fit against the whole card. That let a fed seahorse or octopus paint
+    -- rows below the sand line while the vector views pushed the same animal
+    -- back up into the water -- one animal, two boxes. `scene.critterBox` is now
+    -- the single answer both paths read.
+    ["a critter's box is the water column for a swimmer and the card for a foot"] =
+        function()
+        local w, h = 392, 240
+        local sandTop = geometry.sandTop(h)
+        local waterTop = geometry.waterTop(h)
+
+        -- The two swimmers stop at the sand line: their art has no feet.
+        for _, kind in ipairs({ "seahorse", "octopus" }) do
+            local top, bottom = scene.critterBox(kind, h, sandTop)
+            near(top, waterTop, 1e-9, kind .. " box top is the water line")
+            near(bottom, sandTop, 1e-9,
+                kind .. " box bottom is the sand line, not the card edge")
+        end
+        -- The three floor animals may hang their feet below the sand.
+        for _, kind in ipairs({ "snail", "urchin", "crab" }) do
+            local top, bottom = scene.critterBox(kind, h, sandTop)
+            near(top, waterTop, 1e-9, kind .. " box top is the water line")
+            near(bottom, h, 1e-9, kind .. " box bottom is the card edge")
+        end
+
+        -- And the fit really does change: a block that overflows the water
+        -- column but still fits the card is shrunk for a swimmer and left alone
+        -- for a floor animal, because only the floor animal's box reaches the
+        -- card edge.
+        local blockW, blockH = 40, (sandTop - waterTop) + 10
+        local seaTop, seaBottom = scene.critterBox("seahorse", h, sandTop)
+        local snailTop, snailBottom = scene.critterBox("snail", h, sandTop)
+        local seaFit = scene.fitScale(blockW, 0, 0, blockH, w,
+            seaTop, seaBottom)
+        local snailFit = scene.fitScale(blockW, 0, 0, blockH, w,
+            snailTop, snailBottom)
+        truthy(seaFit < 1, "a swimmer's over-tall block is shrunk to the water")
+        near(snailFit, 1, 1e-9, "the same block fits a floor animal's card")
+    end,
+
     ["fishDrawSize is the one wall cap both views read"] = function()
-        -- The draw path and both food-cover tests call this, so the size a
-        -- pellet is hidden against is the size the fish is painted at. Before
-        -- it existed the formula was copy-pasted three times and the vector
-        -- food-cover silently used the uncapped size.
         local w, sandTop = 392, 240 * 0.86
         -- A fish that already fits is left alone.
         near(scene.fishDrawSize(40, 0.58, 0.58, 0.34, 0.34, w, sandTop),

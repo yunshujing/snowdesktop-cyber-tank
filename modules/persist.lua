@@ -47,6 +47,14 @@ function persist.save(tank)
             mark = f.mark, phase = f.phase,
             petCooldown = f.petCooldown or 0,
             trustPaid = f.trustPaid and true or false,
+            -- The feeding reaction. `grow` is the swell and `growHold` is the
+            -- 2.5 s window that holds it; without them a restart inside the hold
+            -- snapped a just-fed fish from 1.26x back to 1.0x, and the +35%
+            -- excite pulse went with it. Autosave runs every 30 s and again on
+            -- hide/dispose, so that window was easy to hit.
+            grow = f.grow or 0,
+            growHold = f.growHold or 0,
+            excite = f.excite or 0,
         }
     end
 
@@ -91,6 +99,12 @@ function persist.save(tank)
                 goal = c.goal, goalAge = c.goalAge,
                 speed = c.speed,
                 exploreX = c.exploreX, exploreY = c.exploreY,
+                -- Same reaction fields as a fish: a critter's swell and its hold
+                -- are the visible half of a meal, and the code view scales its
+                -- glyphs by the same multiplier.
+                grow = c.grow or 0,
+                growHold = c.growHold or 0,
+                excite = c.excite or 0,
             }
         end
     end
@@ -164,9 +178,23 @@ function persist.load(save, r)
             f.exploreX = num(src.exploreX, f.exploreX, 0.05, 0.95)
             f.exploreY = num(src.exploreY, f.exploreY, sim.BAND_WATER.min,
                 sim.BAND_WATER.max)
-            f.phase = num(src.phase, f.phase, 0, 100)
+            -- `phase` is a pure animation clock: `sim.move` adds to it every
+            -- step and never wraps it, so it grows without bound (a live save
+            -- carried 6793 and 5903). The old [0, 100] clamp therefore truncated
+            -- it on every launch, and since every fish came back with the same
+            -- clamped value they all started a frame in perfect unison --
+            -- sin(phase) identical for the whole tank. It only has to stay
+            -- finite and non-negative, so the ceiling is a corruption guard.
+            f.phase = num(src.phase, f.phase, 0, 1e12)
             f.petCooldown = num(src.petCooldown, 0, 0, 1e9)
             f.trustPaid = src.trustPaid == true
+            -- The feeding reaction, matching what save() writes. `grow` has no
+            -- ceiling in the simulation on purpose (it stacks per meal and the
+            -- wall caps the drawn size instead), so the bound here is only a
+            -- corruption guard against a hostile save, not a gameplay limit.
+            f.grow = num(src.grow, 0, 0, 1e6)
+            f.growHold = num(src.growHold, 0, 0, sim.GROW_HOLD)
+            f.excite = num(src.excite, 0, 0, 1)
             tank.fish[#tank.fish + 1] = f
         end
     end
@@ -248,14 +276,48 @@ function persist.load(save, r)
             end
         end
     end
+    -- How many live bodies to build across all kinds. Building one animal is a
+    -- table plus a dozen rng draws, and this whole loop runs in a single
+    -- callback: a save may legally carry 999 of each of five kinds, and
+    -- constructing that many crossed the host's quota between 1500 and 1700,
+    -- blanking the card on load. Past the ceiling the bodies are capped.
+    --
+    -- `counts` follows the bodies that were built, so the two books agree: the
+    -- shop's count column shows what is really on the sand, a sell never looks
+    -- for an animal that was never constructed, and the balance cannot be farmed
+    -- by selling phantoms. Nothing visible is lost -- the draw ceiling is 48, so
+    -- every count above that was already invisible.
+    --
+    -- The budget is dealt round-robin across kinds, the same split the renderer
+    -- uses, so a save dominated by one species still brings back one of each
+    -- other species instead of 64 snails and no crab.
+    local buildTotals, buildOrder = {}, {}
     for index = 1, #sim.SHOP do
         local item = sim.SHOP[index]
         if item.kind == "critter" then
             local want = wanted[item.id] or 0
+            if want > 0 then
+                buildTotals[item.id] = want
+                buildOrder[#buildOrder + 1] = item.id
+            end
+        end
+    end
+    local buildPlan = sim.allocateRoundRobin(sim.CRITTER_LIVE_CAP,
+        buildTotals, buildOrder)
+    for index = 1, #sim.SHOP do
+        local item = sim.SHOP[index]
+        if item.kind == "critter" then
             local saved = byKind[item.id] or {}
-            for n = 1, want do
+            local build = buildPlan[item.id] or 0
+            for n = 1, build do
                 local src = saved[n]
-                local c = sim.addCritter(tank, item.id)
+                -- Deferred: this loop can add hundreds of animals, and every
+                -- non-deferred add rebuilds `tank.animals` from scratch. One
+                -- sync after the loop is what keeps a big save from dying in
+                -- the loader -- measured, the O(n^2) version crossed the host's
+                -- per-callback quota between 400 and 800 critters and blanked
+                -- the card before a single frame was drawn.
+                local c = sim.addCritter(tank, item.id, true)
                 if c then
                     if type(src) == "table" then
                         -- Clamp to the band this kind actually lives in, not a
@@ -266,7 +328,11 @@ function persist.load(save, r)
                             or sim.BAND_WATER
                         c.x = num(src.x, c.x, 0.05, 0.95)
                         c.y = num(src.y, c.y, band.min, band.max)
-                        c.phase = num(src.phase, c.phase, 0, 1000)
+                        -- Same reasoning as a fish's phase: an unwrapped
+                        -- animation clock, so the ceiling is a corruption guard
+                        -- and not the [0, 1000] that used to truncate it. A live
+                        -- save carried 6453, 6433 and 6565.
+                        c.phase = num(src.phase, c.phase, 0, 1e12)
                         c.hunger = num(src.hunger, c.hunger, 0, 10)
                         c.energy = num(src.energy, c.energy, 0, 10)
                         c.stress = num(src.stress, c.stress, 0, 10)
@@ -277,7 +343,21 @@ function persist.load(save, r)
                         c.goal = asGoal(src.goal) or c.goal
                         c.speed = num(src.speed, c.speed, 0.02, 0.30)
                         c.exploreX = num(src.exploreX, c.exploreX, 0.05, 0.95)
-                        c.exploreY = num(src.exploreY, c.exploreY, 0.05, 0.95)
+                        -- The wander target has to sit inside this kind's own
+                        -- band, exactly like `c.y` above. It used to be clamped
+                        -- to the generic [0.05, 0.95], so a save written by a
+                        -- build whose critters used the fish's water-column
+                        -- retarget loaded a snail with exploreY = 0.20: it then
+                        -- steered at a point it could never reach and `move`
+                        -- pinned it to the band ceiling, hovering above the sand
+                        -- for the whole goal hold. The fish path in this same
+                        -- function already used BAND_WATER.
+                        c.exploreY = num(src.exploreY, c.exploreY, band.min,
+                            band.max)
+                        -- The feeding reaction, as for a fish.
+                        c.grow = num(src.grow, 0, 0, 1e6)
+                        c.growHold = num(src.growHold, 0, 0, sim.GROW_HOLD)
+                        c.excite = num(src.excite, 0, 0, 1)
                         -- `face` is the mirror the renderer reads. A save from
                         -- before the unified tick has `heading` in {-1, 1} and
                         -- no `face`, so that sign is the facing; anything else
@@ -295,8 +375,18 @@ function persist.load(save, r)
             end
         end
     end
-    -- addCritter owns tank.critters and tank.counts, so there is nothing to
-    -- assign back: the loop above built the list through it.
+    -- addCritter owns tank.critters and tank.counts, so the loop above built the
+    -- list through it and `counts` followed the build. A capped build would
+    -- therefore leave `counts` short of what the save says the player owns --
+    -- and because the next autosave writes `counts`, that truncation would be
+    -- permanent: a tank owning 400 snails would come back with 256 and stay
+    -- there. The owned number is the truth, so restore it. The two books then
+    -- disagree by design: `counts` is what the player owns, `tank.critters` is
+    -- what exists on screen. `sim.sell` removes a body and decrements the count,
+    -- so selling down from 400 works and simply stops drawing fewer of them.
+    for id, want in pairs(wanted) do
+        tank.counts[id] = want
+    end
     -- `unlocks` is derived from `counts` everywhere the renderer looks; rebuild
     -- it here so a load and a purchase agree about what is in the tank.
     sim.syncUnlocks(tank)

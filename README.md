@@ -6,7 +6,7 @@
 
 > 非官方组件，与 pocket-tank / pocket-reef 均无隶属关系。英文名「Cyber Tank」。
 
-> **仓库与工坊已同步到 2.0.1。** 本仓库的 Release 与 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3850023438) 发布的是同一个 `.snowwidget` 包。
+> **仓库与工坊已同步到 2.0.7。** 本仓库的 Release 与 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3850023438) 发布的是同一个 `.snowwidget` 包。
 
 ## 功能
 
@@ -59,7 +59,7 @@
 ## 兼容性
 
 - SnowDesktop 1.0.17.0 及以上（API v2）。
-- 需要的组件能力：`draw.immediate`、`draw.advanced`、`animation.frame`、`schedule.basic`、`interaction.region`、`interaction.pointerActions`、`interaction.contextMenu`、`resource.package`、`module.package`、`layout.relativeUnits`、`layout.referencePixels`、`lifecycle.model`、`lifecycle.event`、`l10n.basic`、`widget.context`、`widget.panel`。
+- 需要的组件能力：`draw.immediate`、`draw.advanced`、`animation.frame`、`schedule.basic`、`interaction.region`、`interaction.pointerActions`、`interaction.contextMenu`、`resource.package`、`module.package`、`layout.relativeUnits`、`lifecycle.model`、`lifecycle.event`、`l10n.basic`、`widget.context`、`widget.panel`。
 - 可选能力：`settings.changeEvent`（有则设置改动即时生效）。
 - 无网络域、无权限。
 - 默认 4×2，最小 2×2，最大 5×4。卡片窄于 260 px 时水草减半绘制，避免糊成一片。
@@ -69,11 +69,15 @@
 - **一份仿真，三条渲染分支**：`modules/sim.lua` 只有一份鱼缸状态和一次 `sim.step` tick；`tank.animals` 是派生列表（鱼在前、动物在后），每条动物跑同一套饥饿 / 体力 / 目标 / 移动 / 进食序列。没有任何地方读 `kind` 决定行为，只有创建时给的 band、speed、spacing 不同。
 - **绘制期夹取，绝不写回**：位置和尺寸的夹取只作用于绘制坐标。早期版本把夹取结果写回 `f.x`/`f.y`，导致渲染器接管了仿真位置——撑大的鱼被推向中央、丢失膨胀、缩小、推力消失，这个循环以帧率运行，就是「鱼移动闪现」和「放大立即回缩」的真因。
 - **尺寸夹取而非仅位置夹取**：`scene.fitScale()` 返回让轮廓塞进框的倍率，`scene.fishDrawSize()` 把它和鱼的实测包围盒封装成一个函数，矢量绘制、代码绘制、两处食物遮挡测试全部读同一个数。只夹位置会让撑大的鱼居中但两翼仍在缸外。
-- **包围盒必须≥实际绘制**：`scene.CRITTER_EXTENT` 的数值按绘制代码逐项算出（海马 up 1.71 = 冠 1.30 + 摆动 0.10 + 线宽/2 0.31；蜗牛 up 2.11 = 足帽 0.39 + 颈 0.72 + 壳 1.00）。声明小了等于没夹住。
+- **包围盒必须≥实际绘制**：`scene.CRITTER_EXTENT` 的数值按绘制代码逐项算出，且霓虹分支的描边半宽也要算进去（章鱼 up 0.99 = 弧心 0.10 + 半径 0.78 + 描边/2 0.11；蜗牛 up 2.19 = 经典 2.06 + 壳描边/2 0.13）。`fitScale` 按声明值缩放，声明小了缩完仍然出界。
 - **浮点容差**：`fitScale` 让跨度等于盒子，但倍率是浮点，重乘后可能超出千分之几像素。`clampBox` 的「太大就居中」判据带 epsilon，否则这点误差会让非对称包围盒的长边被推出 163 px。
 - **代码视图配额**：宿主 1.0.19 收紧了单次回调执行配额。`glowPut` 每个字形原本压 4 次 `draw.text`（一层晕 + 两片侧影 + 核心），越线后每帧被中止。降到 2 次（一层淡晕 + 一层实心核心）后稳定。
+- **食物遮挡每帧只算一次**：`drawFood` 原本对每颗鱼食 × 每条鱼重算一遍鱼的屏幕位置与封顶尺寸，23 条鱼 + 24 颗鱼食就会撞配额、卡片空白。现在 `buildFishCover()` 每帧建一份缓存，矢量与代码视图共用，阈值实测从 23 条升到 40 条。
+- **绘制名额一张表，鱼和动物共用**：宿主按回调算配额，不分物种——48 条鱼加几百只动物和 48 条鱼加几百条鱼一样贵。`sim.planDraw()` 每帧算一次名额（鱼先入场，动物按种类轮转，动物留 12 个保底），三处鱼循环、食物遮挡缓存、代码视图全读同一份，否则各算各的就会漂移。超出名额的动物照常游动吃食存档，只是不画。
+- **加载是一次构造，不是 N 次**：`addCritter` 原本每次都重建整个 `animals` 列表，`persist.load` 恢复 N 只就是 N 次 O(N) 重建。实测 400 只读得进来、800 只配额超限、一帧未画。批量加载改走 `deferSync` 后整轮只同步一次；单次购买仍然立刻同步。
 - **零厚度会崩宿主**：`draw.arc` 的线宽传 0 会让宿主 `0xC0000409` 直接终止进程。所有弧线都过 `safe.thickness()`。
-- **离线性**：`advanceOffline` 走鱼也走动物——只走 `tank.fish` 会让蜗牛回来时和关桌面时一样饿。升级奖励按跨越的每一级分别发，不是只发最后一级。
+- **离线性**：`advanceOffline` 走鱼也走动物——只走 `tank.fish` 会让蜗牛回来时和关桌面时一样饿。升级奖励按跨越的每一级分别发，不是只发最后一级；多条鱼同时升级时合并成一条带数量的提示，不会互相覆盖。
+- **存档读不出来时不覆盖**：`persist.load` 对版本不符或结构损坏的存档返回 nil，`setup` 会把原值移到 `save.unreadable` 并暂停写入，直到玩家买 / 卖 / 重置才恢复——避免「读不出 → 造新缸 → 30 秒后覆盖唯一存档」的静默清空。
 
 ## 开发
 
@@ -81,8 +85,9 @@
 
 ```powershell
 snowwidget lint    .
-snowwidget test    .      # 168 个用例：仿真、几何、绘制、存档、驱动
-snowwidget preview . out.png --columns 4 --rows 2 --locale zh-CN
+snowwidget test    .      # 196 个用例：仿真、几何、绘制、存档、驱动
+# 目录封面：保留真实 4×2 比例，512 方形画布居中，48 px 留白
+snowwidget preview . preview.png --columns 4 --rows 2 --canvas-size 512 --padding 48 --locale zh-CN --storage "view=lively"
 snowwidget quality .
 snowwidget pack    . cyber-tank.snowwidget
 ```

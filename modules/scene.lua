@@ -69,8 +69,8 @@ scene.CRITTER_DROP = {
 -- already had this via the extents fish.update writes; the five critters had
 -- nothing, which is why a fed animal could poke its spines through the card.
 --
--- The values are measured off the draw code, not guessed. Three of them were
--- too small and the clamp believed them: `fitScale` shrinks an animal until its
+-- The values are measured off the draw code, not guessed. Several were too
+-- small and the clamp believed them: `fitScale` shrinks an animal until its
 -- *declared* box fits, so an under-declared edge stays outside the glass even
 -- after the shrink. At 8x the snail and the seahorse drew past the top edge.
 --
@@ -78,15 +78,32 @@ scene.CRITTER_DROP = {
 --   snail    up   = capR 0.39 + neck 0.72 + shell 1.00   = 2.11  (was 1.95)
 --   snail    right= head 1.15 + stalks 0.56 + face 0.26
 --                   + sway 0.12 + eye 0.22             = 2.31  (was 2.15)
--- The other entries were re-derived the same way and already covered their
--- drawing. These are solid-silhouette numbers; the neon halo is a separate,
--- deliberately faint bloom (0.10 alpha) and is not part of the body envelope.
+--
+-- A second pass then found the same class of error in the *neon* branch, where
+-- the body is stroked rather than filled: a stroke is centred on its path, so
+-- it reaches half its own width past the geometry the classic fill stops at.
+-- Those half-widths were never in the table, so a neon octopus drew 0.14 size
+-- above the water line and a neon snail 0.08 above plus 0.09 below the card.
+-- The numbers below now cover both branches, taking whichever reaches further:
+--
+--   octopus up   = arc centre 0.10 + radius 0.78 + stroke/2 0.11 = 0.99
+--                  (classic filled circle stops at 0.83)
+--   snail   up   = classic 2.06; neon adds shell stroke/2 0.13  = 2.19
+--   snail   down = classic 0.42; neon cap arc adds core/2 0.15   = 0.57
+--   snail   left = classic 1.44; neon adds core/2 0.15          = 1.59
+--   crab    up   = dome radius 1.00 + stroke/2 0.12             = 1.12
+--   seahorse left= crown 0.16 + snout 0.62 + stroke/2 0.14      = 0.93
+--   urchin  all  = spine 2.10 + spineW/2 0.08 at the small-bodyR
+--                  floor, where the 1.0 px minimum dominates   = 2.26
+--
+-- The neon halo is still excluded: it is a deliberately faint bloom (0.10
+-- alpha) outside the body, not part of the silhouette the clamp has to hold.
 scene.CRITTER_EXTENT = {
-    seahorse = { left = 0.90, right = 0.95, up = 1.71, down = 1.50 },
-    octopus = { left = 1.30, right = 1.30, up = 0.85, down = 1.75 },
-    snail = { left = 1.50, right = 2.31, up = 2.11, down = 0.45 },
-    urchin = { left = 2.20, right = 2.20, up = 2.20, down = 2.20 },
-    crab = { left = 2.30, right = 2.30, up = 1.05, down = 1.45 },
+    seahorse = { left = 0.93, right = 0.95, up = 1.71, down = 1.50 },
+    octopus = { left = 1.30, right = 1.30, up = 0.99, down = 1.75 },
+    snail = { left = 1.59, right = 2.31, up = 2.19, down = 0.57 },
+    urchin = { left = 2.26, right = 2.26, up = 2.26, down = 2.26 },
+    crab = { left = 2.30, right = 2.30, up = 1.12, down = 1.45 },
 }
 
 -- The screen anchor for one animal: the shared sim->pixel mapping, plus the
@@ -189,6 +206,18 @@ function scene.fishDrawSize(size, extLeft, extRight, extUp, extDown, w, sandTop)
     return size * scene.fitScale(halfW, halfW, halfH, halfH, w, 0, sandTop)
 end
 
+-- The box a critter is drawn inside, per kind: the water line at the top, and
+-- at the bottom the sand line for a swimmer or the card edge for a floor
+-- animal. One definition, because the vector clamp and the code view's glyph
+-- block both have to agree -- the code view was fitting against the whole card,
+-- so a fed seahorse painted rows below the sand while the vector views pushed
+-- the same animal back up.
+function scene.critterBox(kind, h, sandTop)
+    local floor = scene.CRITTER_DROP[kind] ~= nil
+    return geometry.waterTop(finite(h, 0)),
+        floor and finite(h, 0) or finite(sandTop, 0)
+end
+
 -- One call per animal: anchor, envelope, box. The box top is the water line for
 -- every animal -- a grown one gets pushed back down into the water column, not
 -- up over the surface, which is what a top of 0 let it do. The box bottom is
@@ -203,9 +232,7 @@ end
 function scene.clampCritter(kind, x, y, size, w, h, sandTop)
     local ext = scene.CRITTER_EXTENT[kind]
     if not ext then return x, y, size end
-    local waterTop = geometry.waterTop(finite(h, 0))
-    local floor = scene.CRITTER_DROP[kind] ~= nil
-    local bottom = floor and finite(h, 0) or finite(sandTop, 0)
+    local waterTop, bottom = scene.critterBox(kind, h, sandTop)
     local fit = scene.fitScale(ext.left * size, ext.right * size,
         ext.up * size, ext.down * size, w, waterTop, bottom)
     local drawSize = size * fit

@@ -215,4 +215,181 @@ return {
         same(persist.offlineSeconds(0, sim.OFFLINE_CAP * 1000 * 2),
             sim.OFFLINE_CAP, "capped")
     end,
+
+    -- The save gained three fields, so the schema stayed at VERSION 1: an
+    -- existing save has none of them and must still load, with the reaction
+    -- simply absent. Bumping the version would have made `load` return nil for
+    -- every save in the wild, which is the wipe `setup` now guards against.
+    ["an old save without the reaction fields still loads"] = function()
+        local tank = sim.newTank(5)
+        local save = persist.save(tank)
+        -- Strip the three fields the old serializer never wrote.
+        for _, f in ipairs(save.fish) do
+            f.grow, f.growHold, f.excite = nil, nil, nil
+        end
+        for _, c in ipairs(save.critters or {}) do
+            c.grow, c.growHold, c.excite = nil, nil, nil
+        end
+        local loaded = persist.load(save, rng.new(2))
+        truthy(loaded, "an old save still loads")
+        same(loaded.fish[1].grow, 0, "grow defaults to zero")
+        same(loaded.fish[1].growHold, 0, "growHold defaults to zero")
+        same(loaded.fish[1].excite, 0, "excite defaults to zero")
+    end,
+
+    -- The swell and its hold are the visible half of a meal, and neither was
+    -- written to the save: a restart inside the 2.5 s hold snapped a just-fed
+    -- fish from 1.26x back to 1.0x and took the +35% excite pulse with it.
+    -- Autosave runs every 30 s and again on hide and dispose, so that window
+    -- was easy to land in.
+    ["a fish keeps its swell and hold across a save"] = function()
+        local tank = sim.newTank(5)
+        local f = tank.fish[1]
+        f.grow = 1.75
+        f.growHold = 2.0
+        f.excite = 0.5
+        local loaded = persist.load(persist.save(tank), rng.new(3))
+        local g = loaded.fish[1]
+        near(g.grow, 1.75, 1e-9, "grow survives")
+        near(g.growHold, 2.0, 1e-9, "growHold survives")
+        near(g.excite, 0.5, 1e-9, "excite survives")
+    end,
+
+    ["a critter keeps its swell and hold across a save"] = function()
+        local tank = sim.newTank(5)
+        local c = sim.addCritter(tank, "snail")
+        c.grow = 0.52
+        c.growHold = 1.25
+        c.excite = 0.25
+        local loaded = persist.load(persist.save(tank), rng.new(3))
+        local found
+        for index = 1, #loaded.critters do
+            if loaded.critters[index].kind == "snail" then
+                found = loaded.critters[index]
+            end
+        end
+        truthy(found, "the snail came back")
+        near(found.grow, 0.52, 1e-9, "grow survives")
+        near(found.growHold, 1.25, 1e-9, "growHold survives")
+        near(found.excite, 0.25, 1e-9, "excite survives")
+    end,
+
+    -- `exploreY` is where `targetFor` steers. It was clamped to the generic
+    -- [0.05, 0.95] while `c.y` used the kind's own band, so a save carrying a
+    -- mid-water wander target loaded a snail with exploreY = 0.20: it steered at
+    -- a point it could never reach and `move` pinned it to the band ceiling,
+    -- hovering above the sand for the whole goal hold.
+    ["a critter wander target loads inside its own band"] = function()
+        local tank = sim.newTank(5)
+        sim.addCritter(tank, "snail")
+        sim.addCritter(tank, "seahorse")
+        local save = persist.save(tank)
+        -- A save written by a build whose critters used the fish's
+        -- water-column retarget.
+        save.critters[1].exploreY = 0.20
+        save.critters[2].exploreY = 0.95
+        local loaded = persist.load(save, rng.new(4))
+        for index = 1, #loaded.critters do
+            local c = loaded.critters[index]
+            local band = sim.CRITTER_BAND[c.kind]
+            truthy(c.exploreY >= band.min and c.exploreY <= band.max,
+                string.format(
+                    "%s exploreY %.4f is outside its band [%.2f, %.2f]",
+                    c.kind, c.exploreY, band.min, band.max))
+        end
+    end,
+
+    -- `phase` is an animation clock that `sim.move` increments and never wraps,
+    -- so it grows without bound -- a live save carried 6793 and 5903. The old
+    -- [0, 100] clamp truncated it on every launch, and because every fish came
+    -- back with the same clamped value they all started in perfect unison.
+    ["a large animation phase survives a save"] = function()
+        local tank = sim.newTank(5)
+        local f = tank.fish[1]
+        f.phase = 6793.59
+        local c = sim.addCritter(tank, "snail")
+        c.phase = 6453.81
+        local loaded = persist.load(persist.save(tank), rng.new(6))
+        near(loaded.fish[1].phase, 6793.59, 1e-9, "a fish keeps its phase")
+        local found
+        for index = 1, #loaded.critters do
+            if loaded.critters[index].kind == "snail" then
+                found = loaded.critters[index]
+            end
+        end
+        truthy(found, "the snail came back")
+        near(found.phase, 6453.81, 1e-9, "a critter keeps its phase")
+    end,
+
+    -- A save may legally carry 999 of each of the five critter kinds, and every
+    -- animal is a table built with a dozen rng draws. Measured against the
+    -- host's per-callback quota, constructing that many died between 1500 and
+    -- 1700 and blanked the card on load. The loader now builds at most
+    -- CRITTER_LIVE_CAP bodies.
+    ["a save with thousands of critters loads a capped number of bodies"] =
+        function()
+        local tank = sim.newTank(31)
+        -- Build the save directly: buying 4995 through the shop would hit the
+        -- same construction cost in the test as in the loader.
+        local counts, critters = {}, {}
+        local kinds = { "snail", "urchin", "crab", "seahorse", "octopus" }
+        for _, kind in ipairs(kinds) do
+            counts[kind] = 999
+            for n = 1, 999 do
+                critters[#critters + 1] = { kind = kind, x = 0.5, y = 0.5 }
+            end
+        end
+        local save = persist.save(tank)
+        save.counts = counts
+        save.critters = critters
+        save.unlocks = kinds
+        local loaded = persist.load(save, rng.new(1))
+        truthy(loaded ~= nil, "the save still loads")
+        same(#loaded.critters, sim.CRITTER_LIVE_CAP,
+            "bodies stop at the construction ceiling")
+        -- Ownership is not capped. `counts` is what the player owns and it is
+        -- what the next autosave writes, so truncating it here would lose the
+        -- excess permanently -- a tank owning 4995 would come back as 256 and
+        -- stay there. The two books differ by design: counts is ownership,
+        -- tank.critters is what exists on screen.
+        local total = 0
+        for _, kind in ipairs(kinds) do
+            same(sim.itemCount(loaded, kind), 999, "owned count survives")
+            total = total + sim.itemCount(loaded, kind)
+        end
+        same(total, 4995, "nothing the player bought is lost")
+    end,
+
+    -- Selling must still work for a tank whose bodies were capped. Decrementing
+    -- the count while there is no body left to remove is the only reading that
+    -- does not strand the player with animals they own and cannot sell.
+    ["a capped tank can still sell down to nothing"] = function()
+        local tank = sim.newTank(32)
+        tank.creative = true
+        for index = 1, 4 do sim.addCritter(tank, "snail", true) end
+        sim.syncUnlocks(tank)
+        -- Ownership above the bodies, exactly what a capped load produces.
+        tank.counts.snail = 10
+        for index = 1, 6 do
+            truthy(sim.sell(tank, "snail") > 0, "a phantom sale still refunds")
+        end
+        same(sim.itemCount(tank, "snail"), 4, "count is down to the bodies")
+        for index = 1, 4 do
+            truthy(sim.sell(tank, "snail") > 0, "a real sale refunds")
+        end
+        same(sim.itemCount(tank, "snail"), 0, "nothing left owned")
+        same(#tank.critters, 0, "nothing left on the sand")
+        same(sim.sell(tank, "snail"), 0, "an empty tank sells nothing")
+    end,
+
+    -- The ceiling has to sit under the measured construction failure and above
+    -- a tank a player could plausibly fill by hand.
+    ["the live critter cap sits under the construction failure point"] =
+        function()
+        truthy(sim.CRITTER_LIVE_CAP < 1500, string.format(
+            "construction died near 1600, so the cap must stay below it: %d",
+            sim.CRITTER_LIVE_CAP))
+        truthy(sim.CRITTER_LIVE_CAP >= 100,
+            "but a real tank must fit under it")
+    end,
 }

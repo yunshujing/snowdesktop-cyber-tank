@@ -37,12 +37,47 @@ end
 -- is about 0.60 of the font size wide, so this returns the font size that makes
 -- the whole string as long as the vector fish is drawn.
 --
--- The vector body parameter (BODY spans +0.50 to -0.32, tail to -0.52..-0.68)
--- means a whole fish measures about 1.16x its `length` argument from nose to
--- tail tip. The ASCII string is the whole fish, so it aims at that span; aiming
--- at the bare body length made every code-view fish about 15% short.
+-- The string is the whole fish, nose to tail tip, so it aims at that span
+-- rather than at the bare body length -- aiming at the length made every
+-- code-view fish about 15% short.
+--
+-- That span is not one number. The three body forms and three tail shapes give
+-- nine silhouettes, and a single constant could only ever match one of them:
+-- nose-to-tip runs from 0.860 (bulbous with the short tail) to 1.200 (slender
+-- with the long one). `FISH_SPAN` is the classic-plus-long-tail case, 1.14, so a
+-- bulbous fish was drawn 135% of its vector body and a slender one 94% -- the
+-- same fish, two sizes, depending on which view was up. `fishSpan(form, fin)`
+-- now returns the real figure and the caller passes it in.
 geometry.GLYPH_ADVANCE = 0.60
-geometry.FISH_SPAN = 1.16
+geometry.FISH_SPAN = 1.14
+
+-- Nose-to-tail-tip span of a silhouette, in units of the `length` argument, as
+-- a function of the body form and tail shape. Read off `fish.lua`: the nose is
+-- `anchors[1].x` and the tail tip is the furthest TAILS vertex, so each value is
+-- simply `nose + |tip|`:
+--
+--   classic  nose 0.50 + tips 0.54/0.64/0.46 -> 1.04/1.14/0.96
+--   slender  nose 0.56 + same tips          -> 1.10/1.20/1.02
+--   bulbous  nose 0.40 + same tips          -> 0.94/1.04/0.86
+--
+-- Two terms are deliberately left out. `fish.update` wags the tail by up to
+-- `cos(phase) * 0.025` and stretches it by 1.22 at stage 4, so the painted span
+-- runs at most ~0.06 longer than these figures. Both sit far under the 1.35
+-- `CODE_FISH_BOOST` applied on top, and aiming at the nominal body keeps the
+-- glyph block a stable size instead of pulsing with the tail beat.
+geometry.FISH_SPANS = {
+    classic = { 1.04, 1.14, 0.96 },
+    slender = { 1.10, 1.20, 1.02 },
+    bulbous = { 0.94, 1.04, 0.86 },
+}
+
+function geometry.fishSpan(form, fin)
+    local row = geometry.FISH_SPANS[form]
+    if not row then return geometry.FISH_SPAN end
+    local index = math.floor(tonumber(fin) or 1)
+    if index < 1 or index > #row then return geometry.FISH_SPAN end
+    return row[index]
+end
 
 -- Character art reads smaller than its measured size. A 9-character string at
 -- the geometrically-correct length is mostly empty cell with thin strokes, so
@@ -52,8 +87,9 @@ geometry.FISH_SPAN = 1.16
 -- coordinates are all untouched. It is a rendering weight, not a position.
 geometry.CODE_FISH_BOOST = 1.35
 
-function geometry.glyphFontSize(w, h, scale, glyphChars)
-    local target = geometry.fishLength(w, h, scale) * geometry.FISH_SPAN
+function geometry.glyphFontSize(w, h, scale, glyphChars, span)
+    local reach = tonumber(span) or geometry.FISH_SPAN
+    local target = geometry.fishLength(w, h, scale) * reach
         * geometry.CODE_FISH_BOOST
     local cells = math.max(1, tonumber(glyphChars) or 1)
     local size = target / (cells * geometry.GLYPH_ADVANCE)

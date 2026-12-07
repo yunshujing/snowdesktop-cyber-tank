@@ -1,5 +1,6 @@
 local geometry = module.require("modules/geometry.lua")
 local sim = module.require("modules/sim.lua")
+local fish = module.require("modules/fish.lua")
 
 local function near(actual, expected, tolerance, label)
     if math.abs(actual - expected) > tolerance then
@@ -37,12 +38,12 @@ return {
     ["the glyph size is a real pixel number, not just its own formula"] = function()
         -- One hand-computed case: a 392x240 card, stage 1, 9 characters.
         -- body = min(392,240) * 0.26 = 62.4 (inside the 16..110 clamp),
-        -- target = 62.4 * 1.16 * 1.35 = 97.7184,
-        -- size = 97.7184 / (9 * 0.60) = 18.096.
+        -- target = 62.4 * 1.14 * 1.35 = 96.0336,
+        -- size = 96.0336 / (9 * 0.60) = 17.784.
         local font = geometry.glyphFontSize(392, 240, 1, 9)
-        near(font, 18.096, 1e-3, "hand-computed glyph font size")
+        near(font, 17.784, 1e-3, "hand-computed glyph font size")
         -- And it really is a font size: the string's drawn width is the target.
-        near(9 * font * geometry.GLYPH_ADVANCE, 97.7184, 1e-3,
+        near(9 * font * geometry.GLYPH_ADVANCE, 96.0336, 1e-3,
             "string width equals the target")
     end,
 
@@ -90,5 +91,71 @@ return {
     ["glyph font size stays inside the readable band"] = function()
         truthy(geometry.glyphFontSize(20, 20, 1, 9) >= 8, "not unreadably small")
         truthy(geometry.glyphFontSize(2000, 2000, 4, 9) <= 56, "not absurdly big")
+    end,
+
+    -- One constant could only match one of the nine silhouettes. The old
+    -- FISH_SPAN = 1.16 was the classic-plus-long-tail case, so the code view
+    -- drew a bulbous fish at 135% of its vector body and a slender one at 94%:
+    -- the same fish at two sizes depending on which view was up.
+    --
+    -- The table is measured here rather than restated, so a change to the body
+    -- anchors or the tail lobes in `fish.lua` breaks this test instead of
+    -- letting table and drawing drift apart in silence. `fish.update` reports
+    -- extentLeft + extentRight, which is exactly the painted nose-to-tip span.
+    ["each silhouette aims the code view at its own span"] = function()
+        local function paintedSpan(form, fin)
+            -- The tail's horizontal wag is `cos(phase) * 0.025`, so the widest
+            -- frame is phase 0 and the narrowest is pi. Two samples catch both
+            -- ends of the beat without spending the callback's call budget on
+            -- a full sweep.
+            local widest = 0
+            for _, phase in ipairs({ 0, math.pi }) do
+                local f = { form = form, fin = fin, stage = 1, phase = phase }
+                fish.update(f, 0, 0, 1)
+                local span = f.extentLeft + f.extentRight
+                if span > widest then widest = span end
+            end
+            return widest
+        end
+
+        for form = 1, #sim.FORMS do
+            local name = sim.FORMS[form]
+            for fin = 1, 3 do
+                local span = geometry.fishSpan(name, fin)
+                local painted = paintedSpan(form, fin)
+                -- The table is the nominal body; the painted span adds the tail
+                -- wag. Assert both that the table is close to the drawing and
+                -- that it never exceeds it, so the glyph block cannot be aimed
+                -- past the fish it stands for.
+                near(span, painted, 0.03, string.format(
+                    "%s fin %d: the table tracks the painted span", name, fin))
+                truthy(span <= painted + 1e-9, string.format(
+                    "%s fin %d: the table does not overshoot the drawing",
+                    name, fin))
+            end
+        end
+
+        -- The two extremes the comment names, so the spread stays real.
+        near(geometry.fishSpan("bulbous", 3), 0.86, 1e-9, "the shortest")
+        near(geometry.fishSpan("slender", 2), 1.20, 1e-9, "the longest")
+        -- An unknown form or fin falls back rather than erroring.
+        near(geometry.fishSpan("nope", 1), geometry.FISH_SPAN, 1e-9,
+            "unknown form falls back")
+        near(geometry.fishSpan("classic", 9), geometry.FISH_SPAN, 1e-9,
+            "out-of-range fin falls back")
+
+        -- And the font size follows it: a shorter silhouette gets a smaller
+        -- font for the same cell count, so the string stays the same length as
+        -- the body it stands for.
+        local w, h = 392, 240
+        local short = geometry.glyphFontSize(w, h, 1, 9, 0.86)
+        local long = geometry.glyphFontSize(w, h, 1, 9, 1.20)
+        truthy(short < long, "a shorter silhouette gets a smaller font")
+        near(9 * short * geometry.GLYPH_ADVANCE,
+            geometry.fishLength(w, h, 1) * 0.86 * geometry.CODE_FISH_BOOST,
+            1e-6, "the string matches the short body")
+        near(9 * long * geometry.GLYPH_ADVANCE,
+            geometry.fishLength(w, h, 1) * 1.20 * geometry.CODE_FISH_BOOST,
+            1e-6, "the string matches the long body")
     end,
 }

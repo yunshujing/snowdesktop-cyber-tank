@@ -26,6 +26,14 @@ sim.ENERGY_REST = 0.035
 sim.STRESS_UP = 0.0008
 sim.STRESS_HUNGRY = 0.004
 sim.STRESS_DOWN = 0.006
+-- Where a resting fish is allowed to get up again. Entering rest is `stress >
+-- 7.5` above; leaving it has to be lower, or a fish sitting on the line
+-- flickers in and out of rest every couple of steps. This is a 0.05 band, which
+-- is about eight seconds of rest at STRESS_DOWN (0.006/s) -- long enough that
+-- the animal reads as resting rather than twitching, short enough that a hungry
+-- tank does not look asleep. Measured: the longest continuous rest in a six-hour
+-- starve run was 10 s, and the flips dropped 58 -> 10 over 120 s.
+sim.STRESS_REST_EXIT = 7.45
 sim.CURIO_UP = 0.0012
 
 sim.MAX_FOOD = 24
@@ -33,6 +41,10 @@ sim.FOOD_SINK = 0.02
 sim.FOOD_LIFE = 60          -- real seconds, not sim seconds: see the decay in step()
 sim.HUNGER_FLOOR = 7.5
 sim.MEAL_GROWTH = 0.26
+-- Stress relief per bite. Small on purpose: a burst of 3-5 pellets takes a
+-- comfortable fish most of the way back from the rest threshold, without a
+-- single pellet undoing several minutes of accumulated stress.
+sim.MEAL_CALM = 0.25
 sim.MAX_BUBBLE = 24
 
 sim.STAGE_JUV = 2 * 3600
@@ -85,6 +97,53 @@ function sim.reactToMeal(animal)
     animal.grow = (animal.grow or 0) + sim.MEAL_GROWTH
     animal.growHold = sim.GROW_HOLD
     animal.biteWait = sim.BITE_INTERVAL
+    -- A meal is the only thing that brings stress down besides resting, and
+    -- resting alone cannot keep up: a fed fish still gains 0.0008/s, so every
+    -- tank reaches the 7.5 rest threshold after about two and a half hours and
+    -- sits at a 40% rest duty cycle for the rest of its life -- feeding it
+    -- dropped hunger but never the stress, so it never got lively again. One
+    -- bite now relieves a little stress too, which is what makes feeding the
+    -- tank visibly change its behaviour.
+    animal.stress = math.max(0, (animal.stress or 0) - sim.MEAL_CALM)
+end
+
+-- The size an animal is *drawn* at, as opposed to the size it is. `grow` and
+-- `excite` jump to their new values on the bite frame, which is correct for the
+-- simulation -- a pellet is either eaten or not -- but painting that jump moved
+-- the drawn size 61% between two consecutive frames (+26% swell and +35% pulse
+-- landing together), and four pellets were four such jumps. It read as a
+-- stutter, not as swallowing.
+--
+-- So the renderers read this pair instead: the same two numbers, eased toward
+-- the simulation over MEAL_RISE. A bite now swells in over ~0.3 s, and the hold
+-- and taper that follow are unchanged because they are the sim values' shape,
+-- just followed with a short lag.
+--
+-- Falls back to the sim pair when no eased value exists yet, so a save loaded
+-- mid-swell opens at its real size instead of animating up from zero.
+function sim.drawn(animal)
+    if not animal then return 0, 0 end
+    return animal.growDraw or animal.grow or 0,
+        animal.exciteDraw or animal.excite or 0
+end
+
+-- Advance the eased pair toward the simulation. Real seconds, like the rest of
+-- the reaction: a swell is a thing the eye watches, not a thing the tank's
+-- speed setting should stretch.
+local function easeDrawn(animal, realDt)
+    if realDt <= 0 then return end
+    local grow = animal.grow or 0
+    local excite = animal.excite or 0
+    if animal.growDraw == nil then animal.growDraw = grow end
+    if animal.exciteDraw == nil then animal.exciteDraw = excite end
+    local k = 1 - math.exp(-realDt / sim.MEAL_RISE)
+    animal.growDraw = animal.growDraw + (grow - animal.growDraw) * k
+    animal.exciteDraw = animal.exciteDraw + (excite - animal.exciteDraw) * k
+    -- Snap the tail so the fields do not carry an asymptote forever.
+    if math.abs(grow - animal.growDraw) < 1e-4 then animal.growDraw = grow end
+    if math.abs(excite - animal.exciteDraw) < 1e-4 then
+        animal.exciteDraw = excite
+    end
 end
 
 -- The same decay every animal runs, so the swell eases on one clock. `dt` is
@@ -99,6 +158,7 @@ end
 -- one reaction that eases rather than two that finish at different times.
 function sim.relaxMeal(animal, realDt)
     realDt = math.max(0, realDt or 0)
+    easeDrawn(animal, realDt)
     local hold = animal.growHold or 0
     if hold > 0 then
         -- The hold is a countdown, not a gate on the whole step: whatever real
@@ -146,11 +206,153 @@ sim.GROW_HOLD = 2.5            -- real seconds the swell holds after a bite
 -- the fish was back to normal inside a second, which read as a snap; at 6 the
 -- taper is visible over ten seconds without feeling slow.
 sim.GROW_DECAY = 6.0
+-- How long the drawn swell and pulse take to catch up with the simulation
+-- after a bite, in real seconds. This is the fix for "eating looks stuttery":
+-- the bite itself is instantaneous in the sim, and painting it directly moved
+-- the drawn size 61% in one frame. 0.10 s puts the whole rise inside about
+-- 0.3 s, which reads as a swallow instead of a jump.
+sim.MEAL_RISE = 0.10
 -- How long the excitement pulse lasts, in real seconds. One constant for fish
 -- and critters: the two used to decay on different clocks (0.9 s real for a
 -- fish, 1.6 s of *sim* time for a critter), so at 16x a critter's reaction was
 -- over in a tenth of a second while a fish's lasted nearly a second.
 sim.EXCITE_DECAY = 0.9
+-- How many times the renderer re-asks for a frame after the host answers
+-- "hidden", before it stops and waits for the visibility event instead. The
+-- retry used to be unconditional, so a widget left hidden re-armed the timer on
+-- every fire for the life of the instance: one host event per `whenHidden`
+-- throttle window (5 s), 720 an hour, for a tank nobody is looking at. A few
+-- attempts cover a host that is only mid-transition.
+sim.HIDDEN_RETRY_LIMIT = 4
+-- How many copies of one decor kind the renderer paints, whatever the count is.
+-- The shop has no purchase cap on purpose, and `persist.load` lets a save carry
+-- 999 of each, so an uncapped render loop can be asked for 4 x 999 draw groups
+-- a frame -- past the host's per-callback execution quota, which has already
+-- killed this widget once. The player keeps every copy they bought; only the
+-- drawing stops, and by then another rock is indistinguishable on the sand.
+sim.DECOR_DRAW_CAP = 24
+-- How many fish the renderer draws, whatever the tank holds. The shop has no
+-- purchase cap (200 sand dollars a fish, and an idle tank earns one a minute,
+-- so sixty fish is reachable in an evening), and every fish costs about fifteen
+-- draw calls. Measured against the host's per-callback execution quota, the
+-- vector view dies somewhere between 59 and 60 fish -- the callback aborts and
+-- the card goes blank, which is the worst failure this widget has. The player
+-- keeps every fish they bought and the simulation still runs all of them; only
+-- the drawing stops, exactly like DECOR_DRAW_CAP.
+sim.FISH_DRAW_CAP = 48
+-- The shared ceiling on animals drawn in one frame, fish and critters together.
+-- The quota is spent per callback, not per species: 48 fish plus a few hundred
+-- critters costs the same as 48 fish plus a few hundred fish, and the measured
+-- kill point was 60 fish. Fish are capped at FISH_DRAW_CAP, critters had no cap
+-- at all -- `persist.load` accepts 999 of each of the five kinds, and creative
+-- mode sells them free -- so a legal save could ask for five thousand animals
+-- and blank the card. Animals are admitted in list order until this ceiling;
+-- past it the simulation keeps running every one of them and only the drawing
+-- stops, the same trade DECOR_DRAW_CAP makes. The ceiling equals FISH_DRAW_CAP
+-- so a fish-only tank is never drawn smaller than it was before this existed.
+sim.ANIMAL_DRAW_CAP = 48
+-- How many live critters the tank may hold at once, all kinds together. This is
+-- not a shop rule -- the shop still sells without limit, and `counts` keeps the
+-- full number the player owns. It is a construction ceiling: every animal is a
+-- table built through `newFish` (a dozen rng draws plus derived fields), and
+-- `persist.load` runs that construction inside one callback. Measured against
+-- the host's per-callback quota, constructing died between 1500 and 1700 animals;
+-- a legal save carries 999 of each of five kinds. Past this ceiling the loader
+-- builds this many live animals and keeps the rest in `counts`, so the shop and
+-- the balance stay correct and only the number of bodies on the sand is capped.
+sim.CRITTER_LIVE_CAP = 256
+-- How many critter slots the renderer keeps for critters when fish would
+-- otherwise spend the whole ceiling. A full tank of 48 fish left zero slots, so
+-- a tank with 48 fish and three snails drew no snails at all -- animals vanished
+-- from a tank that still owns them. Small on purpose: it covers a plausible
+-- mixed tank without starving the fish of their own cap.
+sim.CRITTER_DRAW_FLOOR = 12
+
+-- Deal `budget` bodies across kinds, one per kind per pass, so a kind that
+-- dominates the count cannot crowd the others out of the frame. `totals` maps
+-- kind to how many exist; `order` is the first-seen order, which keeps the
+-- split stable frame to frame. Writes into `out` (cleared first) so the caller
+-- can reuse one table across frames -- this runs every frame, and a fresh table
+-- per frame is allocation the host's quota counts.
+function sim.allocateRoundRobin(budget, totals, order, out)
+    out = out or {}
+    for kind in pairs(out) do out[kind] = nil end
+    local left = budget
+    local round = 0
+    while left > 0 do
+        local dealt = false
+        for index = 1, #order do
+            if left <= 0 then break end
+            local kind = order[index]
+            if round < (totals[kind] or 0) then
+                out[kind] = (out[kind] or 0) + 1
+                left = left - 1
+                dealt = true
+            end
+        end
+        if not dealt then break end
+        round = round + 1
+    end
+    return out
+end
+
+-- Which animals one frame draws, from one shared ceiling. Returns the fish
+-- count and a per-kind critter count. The renderer reads this once per pass so
+-- its several loops (two depth layers, the food cover cache, the code view) all
+-- paint the same set -- computing the cap independently in each loop is how
+-- they drift apart.
+--
+-- Fish are admitted first, then critters round-robin by kind. A straight
+-- list-order fill gave every slot to whichever kind was bought first: a save
+-- carrying 999 snails and one crab drew 46 snails and no crab at all, which
+-- reads as a broken tank rather than a full one.
+--
+-- Critters keep a floor. Fish filling the whole ceiling meant a tank with 48
+-- fish and three snails drew no snails at all -- the animals vanished from a
+-- tank that still owns them. The floor is only taken when critters exist, so a
+-- fish-only tank still draws its full `FISH_DRAW_CAP`.
+--
+-- `scratch` carries reusable tables across frames. This runs on every frame of
+-- every view, and the code view already sits near the host's per-callback
+-- quota: three fresh tables a frame was enough to push it over and blank the
+-- card in the live host while the wider preview budget still passed.
+function sim.planDraw(tank, scratch)
+    scratch = scratch or { counts = {}, totals = {}, order = {} }
+    local fish = tank.fish
+    local list = tank.critters
+    local hasCritters = type(list) == "table" and #list > 0
+    local reserve = 0
+    if hasCritters then
+        reserve = math.min(#list, sim.CRITTER_DRAW_FLOOR)
+    end
+    local fishCount = 0
+    if type(fish) == "table" then
+        fishCount = math.min(#fish, sim.FISH_DRAW_CAP,
+            sim.ANIMAL_DRAW_CAP - reserve)
+    end
+    local left = sim.ANIMAL_DRAW_CAP - fishCount
+    if left <= 0 or not hasCritters then return fishCount, scratch.counts end
+    local totals = scratch.totals
+    local order = scratch.order
+    for kind in pairs(totals) do totals[kind] = nil end
+    local n = 0
+    for index = 1, #list do
+        local kind = list[index].kind
+        if kind then
+            if not totals[kind] then
+                totals[kind] = 0
+                n = n + 1
+                order[n] = kind
+            end
+            totals[kind] = totals[kind] + 1
+        end
+    end
+    -- A shorter list leaves stale kind names past `n`; drop them so the
+    -- round-robin does not deal bodies to a species the tank no longer has.
+    for index = n + 1, #order do order[index] = nil end
+    return fishCount,
+        sim.allocateRoundRobin(left, totals, order, scratch.counts)
+end
 -- How often a fish re-answers "which pellet is nearest". A pellet drifts slowly
 -- and a fish does not need a fresh answer at 60 fps; the cache is invalidated
 -- immediately whenever the food list changes (tank.foodRev), so new food is
@@ -428,6 +630,16 @@ function sim.chooseGoal(f, tank, night)
         return "seek_food"
     end
     if f.energy < 2.5 or f.stress > 7.5 then
+        return "rest"
+    end
+    -- Hysteresis under the stress rest. Resting drops stress at STRESS_DOWN
+    -- (0.006/s) and swimming raises it at STRESS_HUNGRY (0.004/s), so a fish
+    -- parked exactly on 7.5 sat down, dipped under the line on the next step,
+    -- stood up, and was over it again in two more. Measured on a starving
+    -- tank: twelve stand-up/sit-down cycles in twenty-four seconds, which read
+    -- as twitching rather than resting. A fish already down now stays down
+    -- until the stress has genuinely come off.
+    if f.goal == "rest" and f.stress > sim.STRESS_REST_EXIT then
         return "rest"
     end
     -- Night rest. This used to require hunger < 5, which cannot happen: the
@@ -965,9 +1177,16 @@ function sim.itemCount(tank, id)
     return tank.unlocks[id] and 1 or 0
 end
 
--- No cap: every item can be bought without limit. The sentinel is infinite so
--- every existing `count >= itemCap(id)` comparison stays false, and the one
--- display site checks `sim.isUnlimited` before printing "n/cap".
+-- No purchase cap: every item can be bought without limit. `itemCap` returns a
+-- sentinel that always compares greater than any count, so an existing
+-- `count >= itemCap(id)` guard stays false, and the shop prints the bare count
+-- rather than "n/cap". Nothing in `main.lua` calls these two -- they are the
+-- machine-readable form of the rule, kept because `sim_test` asserts it, not
+-- because a display site consults them.
+--
+-- Note the cap that does exist is on *drawing*, not on owning: the renderer
+-- stops at `sim.DECOR_DRAW_CAP` copies per kind so a save carrying 999 of each
+-- cannot cross the host's per-callback execution quota.
 function sim.itemCap(id)
     if not sim.shopItem(id) then return 0 end
     return sim.UNLIMITED
@@ -1017,7 +1236,15 @@ sim.syncUnlocks = syncUnlocks
 -- it runs through the same tick. The three tables that differ per kind are
 -- its band (where it may go), its speed and its spacing radius. Nothing else
 -- about it is special.
-function sim.addCritter(tank, kind)
+--
+-- `deferSync` exists for the loader. `syncUnlocks` rebuilds `tank.animals`,
+-- which is O(n), and this used to call it on every add -- so restoring a save
+-- with N critters cost N rebuilds of an N-long list. Measured against the
+-- host's per-callback quota, that path died between 400 and 800 critters, long
+-- before a single frame was drawn: the card went blank on load, which is the
+-- worst place for it. A batch caller passes true and calls `sim.syncUnlocks`
+-- once at the end; a single purchase leaves it off and pays one rebuild.
+function sim.addCritter(tank, kind, deferSync)
     local r = tank.rng
     local band = sim.CRITTER_BAND[kind] or sim.BAND_WATER
     -- Spawn spread. Within a kind it is the count; across kinds it is a
@@ -1048,24 +1275,35 @@ function sim.addCritter(tank, kind)
     c.exploreX, c.exploreY = c.x, c.y
     tank.counts[kind] = (tank.counts[kind] or 0) + 1
     tank.critters[#tank.critters + 1] = c
-    syncUnlocks(tank)
+    if not deferSync then syncUnlocks(tank) end
     return c
 end
 
 -- Remove one animal of a kind. The last one removes the unlock too, so the
 -- renderer stops drawing it.
+--
+-- `counts` is the authority on what the player owns; `tank.critters` is what
+-- exists on screen, and the two can differ: the loader caps how many bodies it
+-- constructs (`CRITTER_LIVE_CAP`) while keeping the owned number, so a tank
+-- owning 400 snails may hold 256 bodies. A sale always decrements the count and
+-- removes a body when one exists -- the first 144 sales of that tank remove
+-- nothing visible, the rest remove bodies. Refusing to sell would strand the
+-- player with animals they own and cannot get rid of.
 function sim.removeCritter(tank, kind)
     local list = tank.critters
-    if not list then return false end
-    for index = #list, 1, -1 do
-        if list[index].kind == kind then
-            table.remove(list, index)
-            tank.counts[kind] = math.max(0, (tank.counts[kind] or 1) - 1)
-            syncUnlocks(tank)
-            return true
+    local count = tank.counts[kind] or 0
+    if count <= 0 then return false end
+    if type(list) == "table" then
+        for index = #list, 1, -1 do
+            if list[index].kind == kind then
+                table.remove(list, index)
+                break
+            end
         end
     end
-    return false
+    tank.counts[kind] = count - 1
+    syncUnlocks(tank)
+    return true
 end
 
 function sim.shopItem(id)
@@ -1180,6 +1418,35 @@ function sim.advanceOffline(tank, seconds)
         local c = tank.critters[index]
         c.hunger = math.min(10, c.hunger + sim.HUNGER_PER_S * seconds)
         c.energy = math.min(10, c.energy + 0.0008 * seconds)
+    end
+    -- The meal reaction ages offline too. `grow`, `growHold` and `excite` are
+    -- only aged inside step(), so an absence of any length left them frozen: a
+    -- tank saved 0.4 s after a bite came back with the animal still swollen, and
+    -- because `growDraw` is not persisted, `sim.drawn` fell back to the raw
+    -- `grow` -- so the first frame after a week away painted a 2.4x fish that
+    -- then sat swollen for the whole hold plus the decay tail. Offline time is
+    -- meant to behave like online time at the same rate, and online time has
+    -- been digesting that meal. `relaxMeal` is the same function step() calls,
+    -- so the tail is identical; it also eases `growDraw`, which seeds the pair
+    -- instead of leaving it nil.
+    for index = 1, #tank.fish do
+        sim.relaxMeal(tank.fish[index], seconds)
+    end
+    for index = 1, #tank.critters do
+        sim.relaxMeal(tank.critters[index], seconds)
+    end
+    -- The eased pair jumps to the settled value: nothing was painted while the
+    -- desktop was closed, so there is no on-screen size to interpolate from.
+    -- Leaving `growDraw` at the value `easeDrawn` seeded before the decay would
+    -- draw the animal at its pre-absence size on the first frame -- a small
+    -- version of the same freeze this block exists to fix.
+    for index = 1, #tank.fish do
+        local f = tank.fish[index]
+        f.growDraw, f.exciteDraw = f.grow or 0, f.excite or 0
+    end
+    for index = 1, #tank.critters do
+        local c = tank.critters[index]
+        c.growDraw, c.exciteDraw = c.grow or 0, c.excite or 0
     end
     tank.t = tank.t + seconds
     return seconds
